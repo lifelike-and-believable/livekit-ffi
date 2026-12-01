@@ -1,4 +1,5 @@
 // Copyright 2025 LiveKit, Inc.
+// Modified by Lifelike & Believable, 2026: see vendor/README.md.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,6 +22,7 @@ pub mod candidate;
 pub mod data_channel;
 pub mod frame_cryptor;
 pub mod helper;
+pub mod host_video_codec;
 pub mod jsep;
 pub mod media_stream;
 pub mod media_stream_track;

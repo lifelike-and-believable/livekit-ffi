@@ -1,5 +1,6 @@
 /*
  * Copyright 2025 LiveKit, Inc.
+ * Modified by Lifelike & Believable, 2026: see vendor/README.md.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,6 +21,7 @@
 #include "api/environment/environment.h"
 #include "api/video_codecs/av1_profile.h"
 #include "api/video_codecs/sdp_video_format.h"
+#include "livekit/host_video_codec.h"
 #include "livekit/objc_video_factory.h"
 #include "media/base/media_constants.h"
 #include "modules/video_coding/codecs/h264/include/h264.h"
@@ -42,6 +44,10 @@
 namespace livekit {
 
 VideoDecoderFactory::VideoDecoderFactory() {
+  // First, so a codec the application registers wins over every other
+  // decoder for it.
+  factories_.push_back(std::make_unique<HostVideoDecoderFactory>());
+
 #ifdef __APPLE__
   factories_.push_back(livekit::CreateObjCVideoDecoderFactory());
 #endif
