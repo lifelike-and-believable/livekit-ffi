@@ -17,9 +17,7 @@ with the DLL.
   in the notices. `tools/check-no-video-codecs.ps1` enforces this in CI.
 - Dependencies licensed under more than one licence ("MIT OR Apache-2.0") are
   reproduced under one of the offered licences, as the licences allow.
-- Mozilla Public License 2.0: the crate `webpki-roots` (Mozilla CA root data)
-  is MPL-2.0 and is compiled in unmodified. Its source is available at
-  https://crates.io/crates/webpki-roots and the licence text is in
-  `THIRD_PARTY_LICENSES_RUST.md`.
+- TLS trusts the operating system's certificate store (rustls native roots), so
+  no CA list is bundled and no MPL-2.0 code is compiled in.
 - The Rust licence file is regenerated for every release. Do not edit it by
   hand; change `livekit_ffi/about.toml` or `livekit_ffi/about.hbs` instead.

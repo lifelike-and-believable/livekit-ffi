@@ -18,11 +18,9 @@ accepted = [
     "CC0-1.0",
     "BSL-1.0",
     "CDLA-Permissive-2.0",
-    # MPL-2.0 (file-level copyleft) is deliberately NOT accepted. Exactly one
-    # crate in the shipped tree uses it: webpki-roots 0.25.4 (Mozilla CA root
-    # data, via tokio-tungstenite -> livekit-api). Until the maintainer decides
-    # (accept it here, or move livekit-api off that crate), `cargo about
-    # generate` fails on it and so does the release build.
+    # No copyleft licence (GPL, LGPL, AGPL, MPL) is accepted. livekit_ffi uses
+    # the OS certificate store (rustls native roots) instead of the MPL-2.0
+    # webpki-roots CA list (maintainer, 2026-12-01).
 ]
 
 # The shipped DLL is windows-msvc; this includes platform-specific crates.
