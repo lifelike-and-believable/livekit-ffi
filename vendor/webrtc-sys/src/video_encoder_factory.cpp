@@ -1,5 +1,6 @@
 /*
  * Copyright 2025 LiveKit, Inc.
+ * Modified by Lifelike & Believable, 2026: see vendor/README.md.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -99,6 +100,15 @@ VideoEncoderFactory::CodecSupport
 VideoEncoderFactory::InternalFactory::QueryCodecSupport(
     const webrtc::SdpVideoFormat& format,
     std::optional<std::string> scalability_mode) const {
+  // Answer for the factory Create() would use, so a codec provided by one of
+  // factories_ is not judged by the built-in encoder's capabilities.
+  for (const auto& factory : factories_) {
+    for (const auto& supported_format : factory->GetSupportedFormats()) {
+      if (supported_format.IsSameCodec(format))
+        return factory->QueryCodecSupport(format, scalability_mode);
+    }
+  }
+
   auto original_format =
       webrtc::FuzzyMatchSdpVideoFormat(Factory().GetSupportedFormats(), format);
   return original_format
