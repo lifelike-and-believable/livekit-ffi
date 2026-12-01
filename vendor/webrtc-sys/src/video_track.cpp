@@ -1,5 +1,6 @@
 /*
  * Copyright 2025 LiveKit, Inc.
+ * Modified by Lifelike & Believable, 2026: see vendor/README.md.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -25,6 +26,7 @@
 #include "api/video/video_rotation.h"
 #include "audio/remix_resample.h"
 #include "common_audio/include/audio_util.h"
+#include "livekit/host_video_codec.h"
 #include "livekit/media_stream.h"
 #include "livekit/video_track.h"
 #include "rtc_base/logging.h"
@@ -154,7 +156,12 @@ bool VideoTrackSource::InternalSource::on_captured_frame(
     return false;
   }
 
-  if (adapted_width != frame.width() || adapted_height != frame.height()) {
+  // A host native frame (a GPU texture) would be read back to I420 to be
+  // scaled. The host sizes those frames itself, so resolution adaptation is
+  // skipped for them; frame-rate adaptation (AdaptFrame dropping) still
+  // applies.
+  if ((adapted_width != frame.width() || adapted_height != frame.height()) &&
+      !IsHostNativeBuffer(*buffer)) {
     buffer = buffer->CropAndScale(crop_x, crop_y, crop_width, crop_height,
                                   adapted_width, adapted_height);
   }
