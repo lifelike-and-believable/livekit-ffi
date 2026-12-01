@@ -20,7 +20,7 @@ extern "C" {
  * - DLLs older than livekit_ffi 0.5.0 do not export lk_get_abi_version at all.
  */
 #define LK_ABI_VERSION_MAJOR 1
-#define LK_ABI_VERSION_MINOR 0
+#define LK_ABI_VERSION_MINOR 1
 #define LK_ABI_VERSION ((LK_ABI_VERSION_MAJOR << 16) | LK_ABI_VERSION_MINOR)
 
 /**
@@ -531,8 +531,10 @@ LkResult lk_get_data_stats(LkClientHandle*, LkDataStats* out_stats);
 // Video
 // ═══════════════════════════════════════════════════════════════════════════
 //
-// The host pushes raw frames; libwebrtc encodes them in software (VP8, VP9 or AV1).
-// H.264 is compiled out of the shipped libwebrtc; this API never offers it.
+// The host pushes raw frames; libwebrtc encodes them in software (VP8, VP9 or AV1)
+// (Path A), or a host encoder registered with lk_register_video_encoder encodes them
+// (Path B, see "Host codecs" below). H.264 is compiled out of the shipped libwebrtc:
+// it is available only through a host encoder.
 //
 // Versioned structs: every struct below starts with struct_size. Set it to
 // sizeof(the struct) from this header. The library rejects a smaller value (601) and
@@ -542,12 +544,17 @@ LkResult lk_get_data_stats(LkClientHandle*, LkDataStats* out_stats);
 //   601 invalid argument: NULL pointer, struct_size too small, zero or oversized
 //       (> 16384) dimensions, negative or non-finite max_fps, unknown source kind,
 //       frame size different from the track's, stride too small
-//   602 codec not available: H.264 (compiled out) or an unknown LkVideoCodec value
+//   602 codec not available: H.264 without a registered host H.264 encoder, an
+//       unknown LkVideoCodec value, VP9 as a host codec, or a native frame for a
+//       track whose codec has no host encoder with native callbacks
 //   603 not connected
 //   604 publishing the track failed
 //   605 the track was closed by lk_disconnect; destroy the handle and create a new
 //       track after reconnecting
 //   606 called from an FFI callback thread (lk_video_track_create / _destroy)
+//   607 lk_register_video_encoder / _decoder called after the first lk_connect*
+//   608 lk_encoder_deliver / lk_decoder_deliver: the encoder or decoder was
+//       released; the frame is dropped
 //
 // Reconnects: a published video track survives the SDK's own reconnects (it is
 // republished automatically; frames captured meanwhile may be lost). lk_disconnect
@@ -562,9 +569,10 @@ LkResult lk_get_data_stats(LkClientHandle*, LkDataStats* out_stats);
 typedef struct LkVideoTrackHandle LkVideoTrackHandle;
 
 /**
- * Video codec. H264 is reserved: lk_video_track_create returns 602 for it because
- * H.264 is compiled out of this build. The value is a preference; the SFU and the
- * subscribers can still negotiate another codec (see lk_get_video_stats.codec).
+ * Video codec. H264 needs a host encoder (lk_register_video_encoder);
+ * lk_video_track_create returns 602 for it otherwise, because H.264 is compiled out of
+ * this build. The value is a preference; the SFU and the subscribers can still
+ * negotiate another codec (see lk_get_video_stats.codec).
  */
 typedef enum {
   LkVideoCodecVP8 = 1,
@@ -601,7 +609,8 @@ typedef enum {
  * - max_fps: encoder frame-rate cap; 0 uses the SDK default for the resolution
  * - max_bitrate_bps: encoder bitrate cap; 0 uses the SDK default for the resolution
  * - codec: preferred codec (see LkVideoCodec)
- * - simulcast: 1 publishes extra lower-resolution layers (SDK presets), 0 one layer
+ * - simulcast: 1 publishes extra lower-resolution layers (SDK presets), 0 one layer;
+ *   must be 0 when a host encoder is registered for the codec (601)
  * - source: LkVideoSourceKind (0 = camera)
  */
 typedef struct {
@@ -750,6 +759,204 @@ typedef void (*LkVideoFrameCallback)(void* user, const char* participant, const 
  * callback the frames are discarded before conversion.
  */
 LkResult lk_client_set_video_callback(LkClientHandle*, LkVideoFrameCallback cb, void* user);
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Host codecs (Path B)  [ABI 1.1]
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// The host can provide the video encoder and decoder for VP8, AV1 and H.264 (for
+// example a Media Foundation H.264 MFT, NVENC or AMF). libwebrtc then negotiates
+// the codec, packetizes, paces, estimates bandwidth and answers NACK and PLI as
+// usual, but calls the host to encode and decode. H.264 is available only this way.
+// VP9 cannot be a host codec (602).
+//
+// - Register before the first lk_connect* of the process; later calls return 607.
+//   A registration applies to every track and every client of the process: it
+//   replaces libwebrtc's own encoder (or decoder) for that codec.
+// - Formats offered: VP8; AV1 profile 0; H.264 Constrained Baseline 42e01f,
+//   packetization-mode=1, level-asymmetry-allowed=1 (decoders also accept Main
+//   4d001f and High 64001f). One spatial and one temporal layer (L1T1): a host
+//   codec cannot be published with simulcast (601).
+// - Threads: create, encode, set_rates and destroy run on libwebrtc's encoder
+//   queue, one at a time per encoder; decoder callbacks on its decoder queue.
+//   They must not block for long and must not call lk_* functions other than
+//   lk_encoder_deliver / lk_decoder_deliver. Those two may be called from any thread,
+//   inside encode / decode or later, until destroy is called: before destroy, the
+//   library stops accepting deliveries (608) and waits for one in progress on another
+//   thread to return.
+// - Callbacks return 0 on success. A failed create stops the encoder (libwebrtc asks
+//   to switch to another negotiated codec; LiveKit tracks negotiate only one). A failed
+//   encode drops that frame. A failed decode makes libwebrtc request a keyframe.
+//
+// ───────────────────────────────────────────────────────────────────────────
+
+/** Passed to the host's create callbacks; identifies the encoder / decoder in deliver. */
+typedef struct LkEncoderSink LkEncoderSink;
+typedef struct LkDecoderSink LkDecoderSink;
+
+/**
+ * Destination planes for native_to_i420: allocated by the library, written by the host.
+ * Same layout as LkI420Planes with writable pointers.
+ */
+typedef struct {
+  uint32_t struct_size;
+  uint32_t width;
+  uint32_t height;
+  uint8_t* y;
+  uint8_t* u;
+  uint8_t* v;
+  uint32_t stride_y;
+  uint32_t stride_u;
+  uint32_t stride_v;
+} LkI420PlanesMut;
+
+/**
+ * What libwebrtc asks of a new encoder (filled by the library).
+ * - width, height: frame size of this stream
+ * - max_framerate: frame-rate cap
+ * - start/min/max_bitrate_bps: initial target and limits; set_rates updates the target
+ * - screen_content: 1 for a screen-share track (LkVideoSourceScreen)
+ */
+typedef struct {
+  uint32_t struct_size;
+  LkVideoCodec codec;
+  uint32_t width;
+  uint32_t height;
+  double max_framerate;
+  uint64_t start_bitrate_bps;
+  uint64_t min_bitrate_bps;
+  uint64_t max_bitrate_bps;
+  int32_t screen_content;
+} LkEncoderSettings;
+
+/**
+ * Describes one access unit given to lk_encoder_deliver.
+ * - rtp_timestamp, capture_time_us: the values encode received for this frame
+ *   (libwebrtc matches the output to its input by rtp_timestamp)
+ * - width, height: encoded size (0 = the size from create)
+ * - keyframe: 1 for a keyframe (H.264: IDR with SPS and PPS in the access unit)
+ * - qp: average QP, or -1 if unknown
+ */
+typedef struct {
+  uint32_t struct_size;
+  uint32_t rtp_timestamp;
+  int64_t capture_time_us;
+  uint32_t width;
+  uint32_t height;
+  int32_t keyframe;
+  int32_t qp;
+} LkEncodedInfo;
+
+/**
+ * Static properties of a host encoder (copied at registration).
+ * - is_hardware_accelerated: reported in stats; changes libwebrtc's CPU-overuse thresholds
+ * - supports_native_handle: 1 to receive native frames (lk_video_track_capture_native)
+ *   in encode instead of I420; needs native_to_i420 and release_native
+ * - requested_resolution_alignment: frame sides must be a multiple of this (0 or 1 = any)
+ * - implementation_name: shown in stats; UTF-8; may be NULL
+ */
+typedef struct {
+  uint32_t struct_size;
+  int32_t is_hardware_accelerated;
+  int32_t supports_native_handle;
+  uint32_t requested_resolution_alignment;
+  const char* implementation_name;
+} LkEncoderInfo;
+
+/**
+ * Host encoder callbacks (copied at registration; `user` is passed back).
+ * - create: make an encoder for `settings`; store it in *out_encoder and keep `sink`
+ *   for lk_encoder_deliver. Called again (after destroy) when the size or codec changes.
+ * - encode: encode one frame. Exactly one of native_frame / i420 is non-NULL; both are
+ *   valid only during the call (copy, or take your own reference to the native frame,
+ *   if you encode asynchronously). keyframe_requested is 1 when libwebrtc needs a
+ *   keyframe (start, PLI, FIR). Deliver the result now or later with lk_encoder_deliver,
+ *   passing back rtp_timestamp and capture_time_us. Not delivering drops the frame.
+ * - set_rates: new target bitrate (sum over the stream) and frame rate. 0 bps pauses.
+ * - destroy: free the encoder. No lk_encoder_deliver for it after this returns.
+ * - native_to_i420: optional; fill `dst` (sized like the native frame) from a native
+ *   frame. libwebrtc calls it whenever it needs pixels: a software encoder for another
+ *   negotiated codec, an encoder without native support, or a crop it cannot avoid.
+ *   Any thread; must work until release_native.
+ * - release_native: optional (set with native_to_i420); the library no longer
+ *   references the native frame. Called exactly once per frame accepted by
+ *   lk_video_track_capture_native, on any thread.
+ */
+typedef struct {
+  uint32_t struct_size;
+  void* user;
+  int32_t (*create)(void* user, const LkEncoderSettings* settings, LkEncoderSink* sink, void** out_encoder);
+  int32_t (*encode)(void* encoder, void* native_frame, const LkI420Planes* i420,
+                    uint32_t rtp_timestamp, int64_t capture_time_us, int32_t keyframe_requested);
+  void (*set_rates)(void* encoder, uint64_t bitrate_bps, double framerate_fps);
+  void (*destroy)(void* encoder);
+  int32_t (*native_to_i420)(void* user, void* native_frame, const LkI420PlanesMut* dst);
+  void (*release_native)(void* user, void* native_frame);
+} LkVideoEncoderCallbacks;
+
+/**
+ * Register (or replace) the host encoder for `codec` (VP8, AV1 or H264).
+ * Errors: 601 (NULL, struct_size, missing callback, supports_native_handle without the
+ * native callbacks), 602 (VP9 or unknown codec), 607 (after the first lk_connect*).
+ */
+LkResult lk_register_video_encoder(LkVideoCodec codec, const LkVideoEncoderCallbacks* callbacks, const LkEncoderInfo* info);
+
+/**
+ * Hand one encoded access unit to libwebrtc (copied before return). Any thread.
+ * H.264: Annex B byte stream (start codes), one access unit per call.
+ * VP8 / AV1: one frame (AV1: a temporal unit of OBUs, low-overhead format).
+ * Returns 0, 601 (NULL, empty, struct_size) or 608 (the encoder was released).
+ */
+int32_t lk_encoder_deliver(LkEncoderSink* sink, const uint8_t* data, size_t len, const LkEncodedInfo* info);
+
+/**
+ * Host decoder callbacks (copied at registration; `user` is passed back).
+ * - create: make a decoder for `codec`; keep `sink` for lk_decoder_deliver.
+ * - decode: decode one complete access unit (H.264 Annex B). `data` is valid only
+ *   during the call. Deliver the picture now or later with lk_decoder_deliver,
+ *   passing back rtp_timestamp.
+ * - destroy: free the decoder. No lk_decoder_deliver for it after this returns.
+ * Decoded frames reach lk_client_set_video_callback like any other.
+ */
+typedef struct {
+  uint32_t struct_size;
+  void* user;
+  int32_t (*create)(void* user, LkVideoCodec codec, LkDecoderSink* sink, void** out_decoder);
+  int32_t (*decode)(void* decoder, const uint8_t* data, size_t len, uint32_t rtp_timestamp, int32_t keyframe);
+  void (*destroy)(void* decoder);
+} LkVideoDecoderCallbacks;
+
+/**
+ * Register (or replace) the host decoder for `codec` (VP8, AV1 or H264).
+ * Errors as lk_register_video_encoder.
+ */
+LkResult lk_register_video_decoder(LkVideoCodec codec, const LkVideoDecoderCallbacks* callbacks);
+
+/**
+ * Hand one decoded I420 picture to libwebrtc (copied before return). Any thread.
+ * Returns 0, 601 (NULL, struct_size, size, strides) or 608 (the decoder was released).
+ */
+int32_t lk_decoder_deliver(LkDecoderSink* sink, const LkI420Planes* frame, uint32_t rtp_timestamp);
+
+/**
+ * Capture a native host frame (for example a GPU texture) on a track whose codec has
+ * a host encoder with native_to_i420 and release_native. The frame is not copied: the
+ * library holds it until it calls release_native. width and height must equal the
+ * track's. Frames replaced in the hand-off (see lk_video_track_capture_i420) are
+ * released when replaced. A native frame reaches encode unchanged only if nothing has
+ * to touch its pixels: rotation is always 0, and libwebrtc's resolution adaptation is
+ * skipped for native frames (send them at the size you want encoded, a multiple of
+ * requested_resolution_alignment); otherwise native_to_i420 is called.
+ * On an error return the frame stays the caller's (release_native is not called).
+ * Errors: 601 (NULL frame, size), 602 (no host encoder with native callbacks for the
+ * track's codec), 605 (closed).
+ */
+LkResult lk_video_track_capture_native(
+  LkVideoTrackHandle*,
+  void* native_frame,
+  uint32_t width,
+  uint32_t height,
+  int64_t capture_time_us);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Threading and Safety Guarantees
