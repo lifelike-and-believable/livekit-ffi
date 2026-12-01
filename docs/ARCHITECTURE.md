@@ -8,12 +8,13 @@ This document provides a detailed overview of the LiveKit FFI library's internal
 2. [Architecture Layers](#architecture-layers)
 3. [Threading Model](#threading-model)
 4. [Audio Pipeline](#audio-pipeline)
-5. [Data Channel Architecture](#data-channel-architecture)
-6. [Connection Management](#connection-management)
-7. [Memory Management](#memory-management)
-8. [Build System](#build-system)
-9. [Feature Flags](#feature-flags)
-10. [Design Decisions](#design-decisions)
+5. [Video Pipeline](#video-pipeline)
+6. [Data Channel Architecture](#data-channel-architecture)
+7. [Connection Management](#connection-management)
+8. [Memory Management](#memory-management)
+9. [Build System](#build-system)
+10. [Feature Flags](#feature-flags)
+11. [Design Decisions](#design-decisions)
 
 ---
 
@@ -334,6 +335,100 @@ Applications can configure:
 - **Buffer size**: Ring buffer capacity (compile-time)
 
 ---
+
+## Video Pipeline
+
+Video is "host pushes raw frames, libwebrtc encodes in software" (VP8, VP9, AV1;
+H.264 is compiled out), unless the host registers its own codecs (see Host codecs
+below). The ABI types, argument checks and the hand-off slot live in
+`src/video_common.rs`, shared by both backends, so the stub rejects exactly what the
+LiveKit backend rejects.
+
+### Publishing
+
+```
+host thread                          capture worker (std::thread, one per track)
+───────────                          ───────────────────────────────────────────
+lk_video_track_capture_bgra/_i420
+  validate (size, strides, struct_size)
+  BGRA → I420 (libyuv) or I420 copy
+  into a new I420Buffer
+  FrameMailbox::post ──── single slot, ────▶ FrameMailbox::take
+  (returns at once)       latest wins:        NativeVideoSource::capture_frame
+                          a waiting frame        (adaptation, scaling, then the
+                          is replaced and        encoder's own queue)
+                          counted as dropped
+```
+
+- The host thread never takes the client lock to capture: the handle holds the
+  track's shared state directly.
+- `lk_video_track_create` publishes with `TrackPublishOptions { video_codec,
+  video_encoding, simulcast, source }`; 0 for max fps / bitrate takes the SDK's
+  `compute_appropriate_encoding` value for that resolution and source.
+- `NativeVideoSource::new` (libwebrtc 0.3.19) spawns a tokio task that sends an
+  uninitialised I420 buffer at 10 fps until the first `capture_frame`. The FFI
+  enters the runtime for that call and captures one black frame before the track
+  exists, which ends the task without anything being sent.
+- A tokio task per track samples `LocalVideoTrack::get_stats` once a second and
+  stores the outbound-rtp summary that `lk_get_video_stats` returns without blocking.
+- Reconnects: on an SDK full reconnect the SDK republishes the same `LocalVideoTrack`
+  (same `NativeVideoSource`), so the worker keeps feeding it. `lk_disconnect` drops
+  every pipeline, which closes its mailbox (captures return 605) and joins the worker.
+  `lk_video_track_destroy` unpublishes by the track's current sid (it changes when the
+  SDK republishes).
+
+### Subscribing
+
+For each `TrackSubscribed` with a video track the event loop starts a task that
+reads a `NativeVideoStream`. Before each callback it drains the stream to the newest
+frame, converts non-I420 buffers to I420, and calls the user callback through the
+same `CallbackGate` as audio and data. `NativeVideoStream` never ends on its own, so
+the loop aborts the task on `TrackUnsubscribed` and when the session ends.
+
+### Host codecs (Path B)
+
+The host can register encoders and decoders for VP8, AV1 and H.264 as C callbacks.
+They are plugged in inside libwebrtc, below the LiveKit SDK, through a patched
+`webrtc-sys` (`vendor/`, listed in [`vendor/README.md`](../vendor/README.md)):
+
+```
+lk_register_video_encoder / _decoder (livekit_ffi: validate, registry, frozen at
+  │                                   the first lk_connect*)
+  ▼
+lkw_register_host_video_encoder / _decoder (webrtc-sys C interface, re-exported as
+  │                                         libwebrtc::native::host_video_codec)
+  ▼
+process-wide registry ◀── HostVideoEncoderFactory / HostVideoDecoderFactory, first in
+                          webrtc-sys's factories_; they offer formats only for
+                          registered codecs
+                              │
+     libwebrtc SimulcastEncoderAdapter ─▶ HostVideoEncoder ─▶ host encode()
+                                               ▲                    │
+     RTP packetizer, pacer, BWE ◀── OnEncodedImage ◀── lk_encoder_deliver (any thread)
+```
+
+- **Why inside libwebrtc and not before it:** packetization, pacing, bandwidth
+  estimation, NACK and PLI stay libwebrtc's, and the SDK's signalling and codec
+  negotiation stay unchanged. The host only turns frames into bytes and back.
+- **Registration is frozen at the first connect** because each peer connection factory
+  asks the codec factories for formats when it negotiates. A codec registered later
+  would apply to some connections and not to others.
+- **Encoder wrapper (`HostVideoEncoder`).** It creates the host encoder in `InitEncode`
+  and refuses more than one simulcast stream. Every format is offered as L1T1 only.
+  It fills `CodecSpecificInfo` itself: H.264 NonInterleaved packetization, VP8 without
+  temporal layers, and an L1T1 generic frame descriptor and template structure, from
+  which the AV1 RTP dependency descriptor is built. `lk_encoder_deliver` runs under the
+  wrapper's lock. `Release` clears the sink under that lock before it calls the host's
+  `destroy`, so a late delivery returns 608 instead of reaching a freed callback.
+- **Native frames.** `lk_video_track_capture_native` wraps the host pointer in a
+  `kNative` `VideoFrameBuffer` whose `ToI420` calls the host's `native_to_i420` and
+  whose destructor calls `release_native`. The buffer is recognised by its
+  `storage_representation()` string, not by RTTI, because the Windows libwebrtc is built
+  without RTTI. The capture worker passes it to `NativeVideoSource` like an I420
+  buffer. The source skips its crop/scale step for these buffers, so the encoder gets
+  the handle.
+- **`QueryCodecSupport`** asks the factory that would create the encoder (the host one
+  first), so a codec only the host provides is not reported unsupported.
 
 ## Data Channel Architecture
 

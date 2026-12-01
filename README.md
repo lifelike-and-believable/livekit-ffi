@@ -124,6 +124,8 @@ For more examples, see **[Examples](docs/EXAMPLES.md)**.
 
 - **Packet sizes:** Lossy data ≤ ~1300 bytes; reliable up to ~15KiB. Keep mocap packets small and frequent.
 - **Audio pacing:** Feed audio in 10–20ms chunks for optimal latency.
+- **Video:** VP8, VP9 or AV1 tracks from raw BGRA or I420 frames, encoded in software by libwebrtc; remote video arrives as I420. The host can plug in its own (hardware) encoders and decoders for VP8, AV1 and H.264; H.264 is available only that way. See the **[FFI API Guide](docs/FFI_API_GUIDE.md#video)**.
+- **ABI check:** Compare `lk_get_abi_version()` with `LK_ABI_VERSION` from the header before using the library.
 - **Thread safety:** All API functions are thread-safe. Callbacks may run on background threads.
 - **Error handling:** Always check return codes and free error messages with `lk_free_str()`.
 

@@ -1,9 +1,9 @@
 [package]
 name = "livekit_ffi"
-version = "0.4.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
-description = "FFI layer between Unreal Engine and LiveKit SDK (audio + data only)"
+description = "FFI layer between Unreal Engine and LiveKit SDK (audio, video and data)"
 authors = ["Athomas Goldberg <athomas@athomasgoldberg.com>"]
 
 [lib]
@@ -45,6 +45,13 @@ anyhow      = { version = "1.0", optional = true }
 # Lock-free ring buffer for audio frames
 rtrb = { version = "0.3", optional = true }
 futures = { version = "0.3", optional = true }
+
+# ───────────────────────────────────────────────
+# Vendored SDK crates (see ../vendor/README.md)
+# ───────────────────────────────────────────────
+[patch.crates-io]
+webrtc-sys = { path = "../vendor/webrtc-sys" }
+libwebrtc  = { path = "../vendor/libwebrtc" }
 
 # ───────────────────────────────────────────────
 # Build profile

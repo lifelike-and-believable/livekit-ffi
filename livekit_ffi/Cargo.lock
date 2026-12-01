@@ -1102,8 +1102,6 @@ dependencies = [
 [[package]]
 name = "libwebrtc"
 version = "0.3.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2621fee81c55f30be507744b6220b14fdbf5bf78f8f35919a77b66f5ab31a9dd"
 dependencies = [
  "cxx",
  "jni",
@@ -1231,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "livekit_ffi"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64ct",
@@ -2680,8 +2678,6 @@ dependencies = [
 [[package]]
 name = "webrtc-sys"
 version = "0.3.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96fa109636ee0a2aeb84988208f266335ab7480dcdd2881234d795866773e529"
 dependencies = [
  "cc",
  "cxx",
