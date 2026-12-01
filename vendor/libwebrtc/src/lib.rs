@@ -1,4 +1,5 @@
 // Copyright 2025 LiveKit, Inc.
+// Modified by Lifelike & Believable, 2026: see vendor/README.md.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -67,6 +68,7 @@ pub mod native {
     pub use webrtc_sys::webrtc::ffi::create_random_uuid;
 
     pub use crate::imp::{apm, audio_resampler, frame_cryptor, yuv_helper};
+    pub use webrtc_sys::host_video_codec;
 }
 
 #[cfg(target_os = "android")]

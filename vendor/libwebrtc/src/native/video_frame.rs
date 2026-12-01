@@ -1,4 +1,5 @@
 // Copyright 2025 LiveKit, Inc.
+// Modified by Lifelike & Believable, 2026: see vendor/README.md.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -164,6 +165,24 @@ impl NativeBuffer {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn get_cv_pixel_buffer(&self) -> *mut std::ffi::c_void {
         unsafe { vfb_sys::ffi::native_buffer_to_platform_image_buffer(&self.sys_handle) as *mut _ }
+    }
+
+    /// See `vf::native::NativeBuffer::from_host_frame`.
+    pub unsafe fn from_host_frame(
+        codec: i32,
+        frame: *mut std::ffi::c_void,
+        width: u32,
+        height: u32,
+    ) -> Option<vf::native::NativeBuffer> {
+        let raw = webrtc_sys::host_video_codec::lkw_new_host_native_buffer(codec, frame, width, height);
+        if raw.is_null() {
+            return None;
+        }
+        Some(vf::native::NativeBuffer {
+            handle: NativeBuffer {
+                sys_handle: UniquePtr::from_raw(raw as *mut vfb_sys::ffi::VideoFrameBuffer),
+            },
+        })
     }
 
     pub fn sys_handle(&self) -> &vfb_sys::ffi::VideoFrameBuffer {

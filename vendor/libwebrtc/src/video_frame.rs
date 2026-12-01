@@ -1,4 +1,5 @@
 // Copyright 2025 LiveKit, Inc.
+// Modified by Lifelike & Believable, 2026: see vendor/README.md.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -479,6 +480,23 @@ pub mod native {
         /// This function does not bump the reference count of the pixel buffer.
         ///
         /// Safety: The given pointer must be a valid `CVPixelBufferRef`.
+        /// Wraps an application frame (for example a GPU texture) for the host
+        /// video encoder registered for `codec` (webrtc_sys::host_video_codec).
+        /// The buffer converts with that encoder's `native_to_i420` callback
+        /// and calls its `release_native` once when the last reference goes.
+        /// Returns None, leaving `frame` with the caller, if no host encoder
+        /// with both callbacks is registered for `codec` or the size is invalid.
+        ///
+        /// Safety: `frame` must stay valid until `release_native` is called.
+        pub unsafe fn from_host_frame(
+            codec: i32,
+            frame: *mut std::ffi::c_void,
+            width: u32,
+            height: u32,
+        ) -> Option<Self> {
+            vf_imp::NativeBuffer::from_host_frame(codec, frame, width, height)
+        }
+
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         pub unsafe fn from_cv_pixel_buffer(cv_pixel_buffer: *mut std::ffi::c_void) -> Self {
             vf_imp::NativeBuffer::from_cv_pixel_buffer(cv_pixel_buffer)
