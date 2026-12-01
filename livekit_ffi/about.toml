@@ -1,0 +1,31 @@
+# cargo-about configuration: generates the Rust third-party licence notices
+# shipped with every livekit_ffi release (see the README section
+# "Third-party notices").
+#
+# Only the licences the dependency tree actually uses are accepted. A new
+# crate with any other licence makes `cargo about generate` fail in CI, which
+# is the point: a person must review it before it ships.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    "0BSD",
+    "CC0-1.0",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    # No copyleft licence (GPL, LGPL, AGPL, MPL) is accepted. livekit_ffi uses
+    # the OS certificate store (rustls native roots) instead of the MPL-2.0
+    # webpki-roots CA list (maintainer, 2026-12-01).
+]
+
+# The shipped DLL is windows-msvc; this includes platform-specific crates.
+targets = ["x86_64-pc-windows-msvc"]
+
+# Dev and build dependencies do not ship in the DLL.
+ignore-dev-dependencies = true
+ignore-build-dependencies = true

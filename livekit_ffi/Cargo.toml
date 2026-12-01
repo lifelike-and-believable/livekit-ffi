@@ -31,9 +31,9 @@ with_livekit = [
 # ───────────────────────────────────────────────
 [dependencies]
 # LiveKit stack (pinned to a working set)
-# Enable TLS for signaling & APIs via rustls with embedded webpki roots
-livekit          = { version = "=0.7.24", optional = true, default-features = true, features = ["rustls-tls-webpki-roots"] }
-livekit-api      = { version = "=0.4.9", optional = true, default-features = true, features = ["rustls-tls-webpki-roots"] }
+# Enable TLS for signaling & APIs via rustls, trusting the OS certificate store (no bundled MPL-2.0 CA list)
+livekit          = { version = "=0.7.24", optional = true, default-features = true, features = ["rustls-tls-native-roots"] }
+livekit-api      = { version = "=0.4.9", optional = true, default-features = true, features = ["rustls-tls-native-roots"] }
 livekit-protocol = { version = "=0.5.1", optional = true }
 base64ct = "=1.7.3"
 

@@ -5,11 +5,17 @@ on:
     paths:
       - 'livekit_ffi/**'
       - 'tools/**'
+      - 'NOTICE.md'
+      - 'LICENSE'
+      - 'libwebrtc.lock.json'
       - '.github/workflows/build-ffi.yml'
   pull_request:
     paths:
       - 'livekit_ffi/**'
       - 'tools/**'
+      - 'NOTICE.md'
+      - 'LICENSE'
+      - 'libwebrtc.lock.json'
       - '.github/workflows/build-ffi.yml'
   workflow_dispatch:
     inputs:
@@ -114,6 +120,27 @@ jobs:
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File "tools/check-no-video-codecs.ps1" `
             -Binary "livekit_ffi/target/release/livekit_ffi.dll"
+
+      # Third-party notices that ship in both zips. cargo-about fails on any
+      # licence not accepted in livekit_ffi/about.toml, so a new dependency
+      # with an unreviewed licence stops the release here. cargo-about needs
+      # Rust 1.88, newer than the pinned build toolchain, so it is installed
+      # with the stable toolchain; it only reads metadata and builds nothing
+      # that ships. libwebrtc's own LICENSE.md is copied from the pinned zip
+      # (LK_CUSTOM_WEBRTC) by the package scripts.
+      - name: Generate Rust third-party licences
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw "rustup failed" }
+          cargo +stable install cargo-about --version 0.9.3 --locked --features cli
+          if ($LASTEXITCODE -ne 0) { throw "cargo install cargo-about failed" }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File "tools/generate-rust-licenses.ps1" -CrateDir "livekit_ffi" -OutDir "artifacts/notices"
+          if ($LASTEXITCODE -ne 0) { throw "licence generation failed" }
+          if (-not $env:LK_CUSTOM_WEBRTC -or -not (Test-Path (Join-Path $env:LK_CUSTOM_WEBRTC "LICENSE.md"))) {
+            throw "LICENSE.md missing from the pinned libwebrtc; the release needs its notices."
+          }
 
       - name: Package SDK (headers + libs + dll + pdb)
         shell: pwsh

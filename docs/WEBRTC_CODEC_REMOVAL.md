@@ -199,5 +199,11 @@ Once a clean DLL ships:
   which the provenance table still lists as TBD.
 - Drop the ffmpeg/OpenH264 blocker sections from `THIRD_PARTY_NOTICES.md` and
   `THIRD_PARTY_LICENSES.md`.
-- Vendor the libwebrtc `LICENSE.md` that `build_windows.cmd` emits into the
-  artifact directory.
+- Notices now ship in both release zips (see the README section "Third-party
+  notices"): `LICENSE`, `NOTICE.md`, `THIRD_PARTY_LICENSES_RUST.md` (generated
+  by cargo-about) and `THIRD_PARTY_LICENSES_LIBWEBRTC.md` (the `LICENSE.md`
+  that `build_windows.cmd` emits, copied from the pinned zip by the packaging
+  scripts rather than vendored in this repository). Copy them from the zip into
+  the plugin next to the DLL. The pinned zip has no `PATENTS` file; adding it
+  to the zip needs a change to `build-libwebrtc.yml` and a new libwebrtc
+  release.
