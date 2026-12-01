@@ -28,7 +28,10 @@ SDK release with `git format-patch` / `git am`.
 
 | # | Crate | Change | Why |
 | --- | --- | --- | --- |
-| – | – | (none yet) | |
+| 1 | webrtc-sys | `video_encoder_factory.cpp`: `QueryCodecSupport` asks the factory that would create the encoder before the built-in one. | Upstream asked only the built-in factory, so a codec only an added factory provides was reported unsupported. |
+| 2 | webrtc-sys | New `host_video_codec.{h,cpp,rs}`: registry, `HostVideoEncoderFactory`/`HostVideoDecoderFactory` (first in `factories_`), encoder/decoder wrappers, host native buffer, `lkw_*` C interface. | Path B: encoders and decoders provided by the application (hardware encoders), including H.264 with no H.264 code in the library. |
+| 3 | webrtc-sys | `video_track.cpp`: host native frames skip `NativeVideoSource`'s crop/scale. | The crop would convert the native frame to I420 on the capture thread instead of handing it to the host encoder. |
+| 4 | libwebrtc | `NativeBuffer::from_host_frame`; `native::host_video_codec` re-export. | Lets `livekit_ffi` create host native frames and call the `lkw_*` interface. |
 
 ## Updating
 
