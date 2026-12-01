@@ -7,10 +7,11 @@ This guide documents the enhanced LiveKit FFI C API for Unreal Engine and O3DS i
 2. [Audio Configuration](#audio-configuration)
 3. [Data Channel Usage](#data-channel-usage)
    - [Participant Events](#participant-events)
-4. [Connection Lifecycle](#connection-lifecycle)
-5. [Diagnostics and Monitoring](#diagnostics-and-monitoring)
-6. [Error Handling](#error-handling)
-7. [Threading Model](#threading-model)
+4. [Video](#video)
+5. [Connection Lifecycle](#connection-lifecycle)
+6. [Diagnostics and Monitoring](#diagnostics-and-monitoring)
+7. [Error Handling](#error-handling)
+8. [Threading Model](#threading-model)
 
 ## Quick Start
 
@@ -226,6 +227,117 @@ lk_connect(client, url, token);
 - `name` may be `""`.
 - A full reconnect reports every remote participant Left and then Joined.
 
+## Video
+
+The host pushes raw frames; libwebrtc encodes them in software with VP8, VP9 or
+AV1. H.264 is compiled out of the shipped libwebrtc
+([WEBRTC_CODEC_REMOVAL.md](WEBRTC_CODEC_REMOVAL.md)) and is refused with 602.
+
+### Check the Library Version First
+
+Every video struct starts with `struct_size`, so later versions can append fields.
+Before using any of it, check that the loaded library speaks the ABI your header
+describes:
+
+```c
+uint32_t abi = lk_get_abi_version();   // (major << 16) | minor
+if ((abi >> 16) != LK_ABI_VERSION_MAJOR || (abi & 0xFFFF) < LK_ABI_VERSION_MINOR) {
+    // refuse this DLL
+}
+```
+
+Libraries older than 0.5.0 do not export `lk_get_abi_version` at all; a host that
+loads the DLL dynamically should treat a missing export as "too old".
+
+### Publish a Video Track
+
+```c
+LkVideoTrackConfig cfg = {0};
+cfg.struct_size     = sizeof(cfg);
+cfg.track_name      = "viewport";
+cfg.width           = 1280;
+cfg.height          = 720;
+cfg.max_fps         = 30.0;      // 0 = SDK default for the resolution
+cfg.max_bitrate_bps = 0;         // 0 = SDK default for the resolution
+cfg.codec           = LkVideoCodecVP8;
+cfg.simulcast       = 0;
+cfg.source          = LkVideoSourceCamera;   // or LkVideoSourceScreen
+
+LkVideoTrackHandle* video = NULL;
+LkResult r = lk_video_track_create(client, &cfg, &video);   // client must be connected
+```
+
+`lk_video_track_create` blocks for one signalling round trip while the track is
+published. Call it (and `lk_video_track_destroy`) from your own thread, never from an
+FFI callback (606).
+
+### Capture Frames
+
+```c
+// 32-bit frames, bytes in memory order B, G, R, A (Unreal's PF_B8G8R8A8 / FColor):
+lk_video_track_capture_bgra(video, pixels, row_pitch, 1280, 720, capture_time_us);
+
+// or I420 planes:
+LkI420Planes planes = { sizeof(LkI420Planes), 1280, 720, y, u, v, stride_y, stride_u, stride_v };
+lk_video_track_capture_i420(video, &planes, capture_time_us);
+```
+
+- Every frame must have the size the track was created with (601 otherwise). To
+  change the size, destroy the track and create a new one.
+- The data is copied (BGRA is converted to I420 with libyuv) on the calling thread
+  before the call returns; encoding happens elsewhere. The call never waits for the
+  encoder: if the previous frame has not been picked up yet, it is replaced and
+  counted in `LkVideoStats.frames_dropped`, and the call still returns 0.
+- `capture_time_us` only sets the spacing between frames. libwebrtc re-bases it onto
+  its own clock, and receivers do not get it back. Pass a monotonic time for every
+  frame, or 0 for every frame (0 means "now"); do not mix the two. To correlate a
+  video frame with other data, send that correlation over the data channel.
+- Until the first frame is captured nothing is sent on the track.
+
+### Receive Video
+
+```c
+void on_video(void* user, const char* participant, const char* track,
+              const LkVideoFrameI420* f) {
+    // Background thread. f->y/u/v are valid only during this call: copy, then return.
+    copy_i420(f->y, f->stride_y, f->u, f->stride_u, f->v, f->stride_v,
+              f->width, f->height);
+}
+
+lk_client_set_video_callback(client, on_video, my_context);   // before connecting
+```
+
+Each subscribed remote video track gets its own stream. Frames are always delivered
+as I420; other decoded formats are converted first. If your callback falls behind,
+older queued frames of that track are skipped rather than queued. `timestamp_us`
+is the receiver's clock, not the sender's `capture_time_us`.
+
+### Video Statistics
+
+```c
+LkVideoStats st = {0};
+st.struct_size = sizeof(st);
+lk_get_video_stats(video, &st);   // does not block
+// st.frames_captured, st.frames_dropped: FFI counters, always current
+// if st.encoder_stats_valid: st.codec (negotiated), st.frames_encoded,
+//   st.key_frames_encoded, st.frames_sent, st.target_bitrate_bps,
+//   st.encode_width/height/fps, st.quality_limitation (CPU / bandwidth)
+```
+
+The encoder fields come from WebRTC's outbound-rtp statistics, sampled about once a
+second in the background. `codec` is what was actually negotiated: the configured
+codec is a preference, and libwebrtc falls back to its default list when the
+preferred one is not available.
+
+### Video and Reconnects
+
+- While the SDK reconnects on its own, the track stays published; when the SDK has
+  to rebuild the session it republishes the same track. Captures keep returning 0;
+  frames captured meanwhile may be lost.
+- `lk_disconnect` closes every video track: captures then return 605. Call
+  `lk_video_track_destroy` for each handle, then create new tracks after
+  reconnecting.
+
 ## Connection Lifecycle
 
 ### Monitor Connection State
@@ -336,6 +448,13 @@ if (result.code != 0) {
     // 4xx: Lifecycle errors
     //   403: lk_disconnect called from an FFI callback thread
     // 5xx: Internal/unsupported errors (e.g., 501 = not supported)
+    // 6xx: Video errors
+    //   601: Invalid argument (NULL, struct_size, dimensions, frame size, stride)
+    //   602: Codec not available (H.264 is compiled out)
+    //   603: Not connected
+    //   604: Publishing the track failed
+    //   605: Track closed by lk_disconnect (destroy it, create a new one)
+    //   606: lk_video_track_create / _destroy called from an FFI callback thread
     
     printf("Error %d: %s\n", result.code, result.message);
     lk_free_str((char*)result.message);  // Always free error messages
@@ -390,8 +509,9 @@ void on_audio_frame(void* user, const int16_t* pcm, size_t frames,
 ```
 
 **Don't call `lk_*` functions from inside a callback.** Queue the work to your own
-thread. `lk_send_data*` and `lk_disconnect` detect a callback thread and return
-206 / 403 instead of blocking.
+thread. `lk_send_data*`, `lk_disconnect`, `lk_video_track_create` and
+`lk_video_track_destroy` detect a callback thread and return 206 / 403 / 606
+instead of blocking.
 
 ### API Thread Safety
 

@@ -7,6 +7,28 @@ extern "C" {
 #endif
 
 // ═══════════════════════════════════════════════════════════════════════════
+// ABI Version
+// ═══════════════════════════════════════════════════════════════════════════
+
+/**
+ * ABI version of this header, packed as (major << 16) | minor.
+ * - major changes when an existing function, struct layout or enum value changes
+ *   incompatibly; minor changes when declarations are only added.
+ * - A host built against this header can use a DLL when
+ *   (dll >> 16) == LK_ABI_VERSION_MAJOR and (dll & 0xFFFF) >= LK_ABI_VERSION_MINOR,
+ *   where dll = lk_get_abi_version(). Refuse any other DLL.
+ * - DLLs older than livekit_ffi 0.5.0 do not export lk_get_abi_version at all.
+ */
+#define LK_ABI_VERSION_MAJOR 1
+#define LK_ABI_VERSION_MINOR 0
+#define LK_ABI_VERSION ((LK_ABI_VERSION_MAJOR << 16) | LK_ABI_VERSION_MINOR)
+
+/**
+ * ABI version of the loaded library, packed like LK_ABI_VERSION.
+ */
+uint32_t lk_get_abi_version(void);
+
+// ═══════════════════════════════════════════════════════════════════════════
 // Core Types
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -27,6 +49,7 @@ extern "C" {
  * - 3xx: Audio publish errors
  * - 4xx: Lifecycle errors
  * - 5xx: Internal errors
+ * - 6xx: Video errors (see "Video" below)
  */
 typedef struct { int32_t code; const char* message; } LkResult;
 
@@ -505,6 +528,230 @@ LkResult lk_get_audio_stats(LkClientHandle*, LkAudioStats* out_stats);
 LkResult lk_get_data_stats(LkClientHandle*, LkDataStats* out_stats);
 
 // ═══════════════════════════════════════════════════════════════════════════
+// Video
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// The host pushes raw frames; libwebrtc encodes them in software (VP8, VP9 or AV1).
+// H.264 is compiled out of the shipped libwebrtc; this API never offers it.
+//
+// Versioned structs: every struct below starts with struct_size. Set it to
+// sizeof(the struct) from this header. The library rejects a smaller value (601) and
+// ignores fields beyond the ones it knows, so later versions only append fields.
+//
+// Error codes (6xx):
+//   601 invalid argument: NULL pointer, struct_size too small, zero or oversized
+//       (> 16384) dimensions, negative or non-finite max_fps, unknown source kind,
+//       frame size different from the track's, stride too small
+//   602 codec not available: H.264 (compiled out) or an unknown LkVideoCodec value
+//   603 not connected
+//   604 publishing the track failed
+//   605 the track was closed by lk_disconnect; destroy the handle and create a new
+//       track after reconnecting
+//   606 called from an FFI callback thread (lk_video_track_create / _destroy)
+//
+// Reconnects: a published video track survives the SDK's own reconnects (it is
+// republished automatically; frames captured meanwhile may be lost). lk_disconnect
+// closes every video track: captures then return 605. lk_video_track_destroy still
+// has to be called for each handle.
+//
+// ───────────────────────────────────────────────────────────────────────────
+
+/**
+ * Opaque video track handle for publisher-created tracks.
+ */
+typedef struct LkVideoTrackHandle LkVideoTrackHandle;
+
+/**
+ * Video codec. H264 is reserved: lk_video_track_create returns 602 for it because
+ * H.264 is compiled out of this build. The value is a preference; the SFU and the
+ * subscribers can still negotiate another codec (see lk_get_video_stats.codec).
+ */
+typedef enum {
+  LkVideoCodecVP8 = 1,
+  LkVideoCodecVP9 = 2,
+  LkVideoCodecAV1 = 3,
+  LkVideoCodecH264 = 4
+} LkVideoCodec;
+
+/**
+ * What the track shows. Sent to the server as the track source, and picks the SDK's
+ * default encodings when max_bitrate_bps or max_fps is 0: Camera uses LiveKit's
+ * camera presets, Screen its screen-share presets (detail over frame rate).
+ */
+typedef enum {
+  LkVideoSourceCamera = 0,
+  LkVideoSourceScreen = 1
+} LkVideoSourceKind;
+
+/**
+ * Why the encoder is currently reducing quality (WebRTC qualityLimitationReason).
+ */
+typedef enum {
+  LkVideoQualityLimitationNone = 0,
+  LkVideoQualityLimitationCpu = 1,
+  LkVideoQualityLimitationBandwidth = 2,
+  LkVideoQualityLimitationOther = 3
+} LkVideoQualityLimitation;
+
+/**
+ * Video track configuration.
+ * - struct_size: sizeof(LkVideoTrackConfig)
+ * - track_name: track name subscribers see (NULL uses "ue-video-track"); UTF-8
+ * - width, height: frame size; every captured frame must have exactly this size
+ * - max_fps: encoder frame-rate cap; 0 uses the SDK default for the resolution
+ * - max_bitrate_bps: encoder bitrate cap; 0 uses the SDK default for the resolution
+ * - codec: preferred codec (see LkVideoCodec)
+ * - simulcast: 1 publishes extra lower-resolution layers (SDK presets), 0 one layer
+ * - source: LkVideoSourceKind (0 = camera)
+ */
+typedef struct {
+  uint32_t struct_size;
+  const char* track_name;
+  uint32_t width;
+  uint32_t height;
+  double max_fps;
+  uint64_t max_bitrate_bps;
+  LkVideoCodec codec;
+  int32_t simulcast;
+  LkVideoSourceKind source;
+} LkVideoTrackConfig;
+
+/**
+ * I420 planes for lk_video_track_capture_i420.
+ * Y is width x height, U and V are ((width + 1) / 2) x ((height + 1) / 2).
+ * Each plane must hold stride * rows bytes. The planes are copied before the call
+ * returns.
+ */
+typedef struct {
+  uint32_t struct_size;
+  uint32_t width;
+  uint32_t height;
+  const uint8_t* y;
+  const uint8_t* u;
+  const uint8_t* v;
+  uint32_t stride_y;
+  uint32_t stride_u;
+  uint32_t stride_v;
+} LkI420Planes;
+
+/**
+ * Create a video track and publish it. Requires a connected client.
+ * Blocks until the track is published (one signalling round trip). Nothing is sent on
+ * the track until the first frame is captured.
+ */
+LkResult lk_video_track_create(
+  LkClientHandle*,
+  const LkVideoTrackConfig* config,
+  LkVideoTrackHandle** out_track);
+
+/**
+ * Capture one I420 frame.
+ * - capture_time_us: capture time in microseconds on any monotonic clock, or 0 for
+ *   "now"; use one or the other for all frames of a track. Only the spacing between
+ *   frames matters: libwebrtc re-bases it onto its own clock, and subscribers do not
+ *   receive this value.
+ *
+ * Does not block on the encoder: the frame is copied and handed to a per-track
+ * worker. If the previous frame is still waiting there, it is replaced and counted
+ * in LkVideoStats.frames_dropped; the call still returns 0.
+ */
+LkResult lk_video_track_capture_i420(
+  LkVideoTrackHandle*,
+  const LkI420Planes* planes,
+  int64_t capture_time_us);
+
+/**
+ * Capture one 32-bit frame with bytes in memory order B, G, R, A (Unreal's
+ * PF_B8G8R8A8 / FColor, DXGI_FORMAT_B8G8R8A8_UNORM). Alpha is ignored.
+ * data must hold stride * height bytes; stride >= width * 4.
+ * Converted to I420 on the calling thread (libyuv), then handed off as in
+ * lk_video_track_capture_i420.
+ */
+LkResult lk_video_track_capture_bgra(
+  LkVideoTrackHandle*,
+  const uint8_t* data,
+  uint32_t stride,
+  uint32_t width,
+  uint32_t height,
+  int64_t capture_time_us);
+
+/**
+ * Unpublish the track and free the handle. Safe to call with NULL (no-op).
+ * Also required after lk_disconnect closed the track. Must not be called from inside
+ * an FFI callback (returns 606 and keeps the handle).
+ */
+LkResult lk_video_track_destroy(LkVideoTrackHandle*);
+
+/**
+ * Publisher statistics for one video track.
+ * - struct_size: set by the caller to sizeof(LkVideoStats)
+ * - frames_captured: frames handed to the encoder pipeline
+ * - frames_dropped: frames the FFI replaced because the previous one was still waiting
+ * The remaining fields come from WebRTC's outbound-rtp statistics, refreshed about once
+ * a second in the background; they are 0 while encoder_stats_valid is 0.
+ * - codec: negotiated LkVideoCodec (0 if unknown)
+ * - frames_encoded, key_frames_encoded, frames_sent, target_bitrate_bps: summed
+ *   over simulcast layers
+ * - encode_width, encode_height, encode_fps, quality_limitation: of the largest layer
+ */
+typedef struct {
+  uint32_t struct_size;
+  uint64_t frames_captured;
+  uint64_t frames_dropped;
+  int32_t encoder_stats_valid;
+  int32_t codec;
+  uint64_t frames_encoded;
+  uint64_t key_frames_encoded;
+  uint64_t frames_sent;
+  double target_bitrate_bps;
+  uint32_t encode_width;
+  uint32_t encode_height;
+  double encode_fps;
+  int32_t quality_limitation;
+} LkVideoStats;
+
+/**
+ * Get statistics for a video track. Does not block.
+ */
+LkResult lk_get_video_stats(LkVideoTrackHandle*, LkVideoStats* out_stats);
+
+/**
+ * A decoded remote video frame, always I420 (other formats are converted first).
+ * The pointers are valid only during the callback; copy what you need.
+ * - timestamp_us: the receiver's frame timestamp. It is not the sender's
+ *   capture_time_us; use it only for spacing between frames of one track.
+ */
+typedef struct {
+  uint32_t struct_size;
+  uint32_t width;
+  uint32_t height;
+  const uint8_t* y;
+  const uint8_t* u;
+  const uint8_t* v;
+  uint32_t stride_y;
+  uint32_t stride_u;
+  uint32_t stride_v;
+  int64_t timestamp_us;
+} LkVideoFrameI420;
+
+/**
+ * Remote video frame callback.
+ * - participant: identity of the publishing participant (never NULL)
+ * - track: name of the video track (never NULL)
+ * Frames from each subscribed video track arrive on a background thread. If the
+ * callback falls behind, older queued frames of that track are skipped.
+ * NOTE: Callbacks may be invoked on background threads. Never block internally.
+ */
+typedef void (*LkVideoFrameCallback)(void* user, const char* participant, const char* track, const LkVideoFrameI420* frame);
+
+/**
+ * Set the remote video frame callback (NULL clears it). Every remote video track is
+ * subscribed (unless connected as LkRolePublisher) and decoded either way; without a
+ * callback the frames are discarded before conversion.
+ */
+LkResult lk_client_set_video_callback(LkClientHandle*, LkVideoFrameCallback cb, void* user);
+
+// ═══════════════════════════════════════════════════════════════════════════
 // Threading and Safety Guarantees
 // ═══════════════════════════════════════════════════════════════════════════
 //
@@ -512,7 +759,8 @@ LkResult lk_get_data_stats(LkClientHandle*, LkDataStats* out_stats);
 // - Callbacks must not block or perform long-running operations.
 // - Do not call lk_* functions from inside a callback. Queue the work to your own
 //   thread instead (e.g. send a full sync from your game thread after a Joined).
-//   lk_send_data* and lk_disconnect detect this and return 206 / 403.
+//   lk_send_data*, lk_disconnect, lk_video_track_create and lk_video_track_destroy
+//   detect this and return 206 / 403 / 606.
 // - API calls are thread-safe and may be called from any thread.
 // - After lk_disconnect() or lk_client_destroy() returns, no further callbacks
 //   will be invoked.

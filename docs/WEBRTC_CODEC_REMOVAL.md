@@ -4,8 +4,9 @@
 
 The shipped `livekit_ffi.dll` links ffmpeg (`libavcodec` / `libavutil`, LGPL)
 and OpenH264 (`WelsEnc`, covered by Cisco's binary patent grant). Neither is
-reachable: the C ABI in `livekit_ffi/include/livekit_ffi.h` exposes no video
-path at all, and the transport is data-channel mocap plus Opus audio.
+reachable: the C ABI in `livekit_ffi/include/livekit_ffi.h` offers video only as
+VP8, VP9 and AV1, which libwebrtc handles without ffmpeg, and refuses H.264
+(error 602).
 
 Unreachable is not a defense — LGPL obligations attach to distributing the
 bytes. Because nothing calls into them, removal costs zero functionality.

@@ -31,6 +31,16 @@ use livekit::StreamReader;
 use livekit::webrtc::audio_source::{native::NativeAudioSource, AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::prelude::AudioFrame;
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
+use livekit::options::{compute_appropriate_encoding, VideoCodec, VideoEncoding};
+use livekit::webrtc::native::yuv_helper;
+use livekit::webrtc::stats::{QualityLimitationReason, RtcStats};
+use livekit::webrtc::video_frame::native::VideoFrameBufferExt;
+use livekit::webrtc::video_frame::{I420Buffer, VideoBuffer, VideoFrame, VideoRotation};
+use livekit::webrtc::video_source::{native::NativeVideoSource, RtcVideoSource, VideoResolution};
+use livekit::webrtc::video_stream::native::NativeVideoStream;
+use futures::FutureExt;
+
+use crate::video_common::*;
 
 // --------- Internal logging helpers (gated by LkLogLevel) ---------
 // A message is emitted if msg_level <= current level. Default level is Error (quiet).
@@ -352,6 +362,8 @@ struct ClientState {
     audio_tracks: HashMap<u64, AudioPipeline>,
     default_audio_track_id: Option<u64>,
     next_audio_track_id: u64,
+    video_tracks: HashMap<u64, VideoPipeline>,
+    next_video_track_id: u64,
     rt: Arc<Runtime>,
     
     // Callbacks
@@ -362,6 +374,7 @@ struct ClientState {
     audio_format_change_cb: Option<(extern "C" fn(*mut c_void, c_int, c_int), UserPtr)>,
     connection_cb: Option<(extern "C" fn(*mut c_void, LkConnectionState, c_int, *const c_char), UserPtr)>,
     participant_cb: Option<(extern "C" fn(*mut c_void, LkParticipantEvent, *const c_char, *const c_char), UserPtr)>,
+    video_cb: Option<(LkVideoFrameCallback, UserPtr)>,
     gate: Arc<CallbackGate>,
     
     // Configuration
@@ -400,6 +413,8 @@ pub extern "C" fn lk_client_create() -> *mut LkClientHandle {
         audio_tracks: HashMap::new(),
         default_audio_track_id: None,
         next_audio_track_id: 1,
+        video_tracks: HashMap::new(),
+        next_video_track_id: 1,
         rt: runtime(),
         data_cb: None,
         data_cb_ex: None,
@@ -408,6 +423,7 @@ pub extern "C" fn lk_client_create() -> *mut LkClientHandle {
         audio_format_change_cb: None,
         connection_cb: None,
         participant_cb: None,
+        video_cb: None,
         gate: Arc::new(CallbackGate::new()),
         role: LkRole::Both,
         audio_publish_opts: AudioPublishOptions::default(),
@@ -444,6 +460,7 @@ pub extern "C" fn lk_client_destroy(client: *mut LkClientHandle) {
     let (room, rt) = match boxed.0.lock() {
         Ok(mut g) => {
             g.audio_tracks.clear();
+            g.video_tracks.clear();
             (g.room.take(), g.rt.clone())
         }
         Err(_) => (None, runtime()),
@@ -555,6 +572,19 @@ pub extern "C" fn lk_set_participant_callback(
     let c = unsafe { &*(client as *const Client) };
     let mut g = c.0.lock().unwrap();
     g.participant_cb = cb.map(|f| (f, UserPtr(user)));
+    ok()
+}
+
+#[no_mangle]
+pub extern "C" fn lk_client_set_video_callback(
+    client: *mut LkClientHandle,
+    cb: Option<LkVideoFrameCallback>,
+    user: *mut c_void,
+) -> LkResult {
+    if client.is_null() { return err(1, "client null"); }
+    let c = unsafe { &*(client as *const Client) };
+    let mut g = c.0.lock().unwrap();
+    g.video_cb = cb.map(|f| (f, UserPtr(user)));
     ok()
 }
 
@@ -824,6 +854,82 @@ fn spawn_audio_forwarder(ctx: EventCtx, audio: RemoteAudioTrack, participant_ide
     });
 }
 
+/// Runs `f` on the frame as I420, converting other formats first. None for formats with
+/// no CPU-side conversion (platform-native buffers).
+fn with_i420<R>(buffer: &dyn VideoBuffer, f: impl FnOnce(&I420Buffer) -> R) -> Option<R> {
+    if let Some(b) = buffer.as_i420() {
+        return Some(f(b));
+    }
+    let converted = if let Some(b) = buffer.as_i420a() {
+        b.to_i420()
+    } else if let Some(b) = buffer.as_nv12() {
+        b.to_i420()
+    } else if let Some(b) = buffer.as_i422() {
+        b.to_i420()
+    } else if let Some(b) = buffer.as_i444() {
+        b.to_i420()
+    } else if let Some(b) = buffer.as_i010() {
+        b.to_i420()
+    } else {
+        return None;
+    };
+    Some(f(&converted))
+}
+
+fn spawn_video_forwarder(ctx: EventCtx, video: RemoteVideoTrack, participant_identity: String, track_name: String) -> JoinHandle<()> {
+    let rtc = video.rtc_track();
+    tokio::spawn(async move {
+        let mut stream = NativeVideoStream::new(rtc);
+        let participant_c = CString::new(participant_identity).unwrap_or_default();
+        let track_c = CString::new(track_name).unwrap_or_default();
+        let mut logged_first = false;
+        let mut logged_unsupported = false;
+        while let Some(mut frame) = stream.next().await {
+            // A callback that falls behind skips to the newest frame instead of queueing.
+            while let Some(Some(newer)) = stream.next().now_or_never() {
+                frame = newer;
+            }
+            if ctx.gate.current() != ctx.generation {
+                break;
+            }
+            let cb = match ctx.client.lock() {
+                Ok(g) => cb_copy(&g.video_cb),
+                Err(_) => break,
+            };
+            let Some((cb, user)) = cb else { continue; };
+            let delivered = with_i420(&*frame.buffer, |i420| {
+                let (stride_y, stride_u, stride_v) = i420.strides();
+                let (y, u, v) = i420.data();
+                let out = LkVideoFrameI420 {
+                    struct_size: std::mem::size_of::<LkVideoFrameI420>() as u32,
+                    width: i420.width(),
+                    height: i420.height(),
+                    y: y.as_ptr(),
+                    u: u.as_ptr(),
+                    v: v.as_ptr(),
+                    stride_y,
+                    stride_u,
+                    stride_v,
+                    timestamp_us: frame.timestamp_us,
+                };
+                ctx.gate.run(ctx.generation, || cb(user, participant_c.as_ptr(), track_c.as_ptr(), &out));
+                (out.width, out.height)
+            });
+            match delivered {
+                Some((w, h)) if !logged_first => {
+                    lk_log_arc!(ctx.client, LkLogLevel::Debug, "First remote video frame: {}x{}", w, h);
+                    logged_first = true;
+                }
+                None if !logged_unsupported => {
+                    lk_log_arc!(ctx.client, LkLogLevel::Warn, "Dropping remote video frames of unsupported buffer type {:?}", frame.buffer.buffer_type());
+                    logged_unsupported = true;
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
 /// The one event loop both connect paths use, so they cannot drift apart again (#13).
 fn spawn_event_loop(
     rt: &Runtime,
@@ -836,6 +942,9 @@ fn spawn_event_loop(
         // participant who shows up both in the connect-time snapshot and as a queued
         // ParticipantConnected is announced once.
         let mut present: HashSet<String> = HashSet::new();
+        // Remote video forwarders by track sid. NativeVideoStream never ends on its own,
+        // so they are stopped on unsubscribe and when this loop ends.
+        let mut video_tasks: HashMap<String, JoinHandle<()>> = HashMap::new();
         for (identity, name) in initial_participants {
             if present.insert(identity.clone()) {
                 lk_log_arc!(ctx.client, LkLogLevel::Info, "Participant present at connect: '{}'", identity);
@@ -897,15 +1006,32 @@ fn spawn_event_loop(
                     ctx.emit_connection(to_lk_state(state), 0, None);
                 }
                 RoomEvent::TrackSubscribed { track, publication, participant } => {
-                    if let RemoteTrack::Audio(audio) = track {
-                        lk_log_arc!(ctx.client, LkLogLevel::Info, "TrackSubscribed audio: name='{}', sid='{}', participant='{}'", publication.name(), publication.sid(), participant.identity());
-                        spawn_audio_forwarder(ctx.clone(), audio, participant.identity().to_string(), publication.name().to_string());
+                    match track {
+                        RemoteTrack::Audio(audio) => {
+                            lk_log_arc!(ctx.client, LkLogLevel::Info, "TrackSubscribed audio: name='{}', sid='{}', participant='{}'", publication.name(), publication.sid(), participant.identity());
+                            spawn_audio_forwarder(ctx.clone(), audio, participant.identity().to_string(), publication.name().to_string());
+                        }
+                        RemoteTrack::Video(video) => {
+                            lk_log_arc!(ctx.client, LkLogLevel::Info, "TrackSubscribed video: name='{}', sid='{}', participant='{}'", publication.name(), publication.sid(), participant.identity());
+                            let task = spawn_video_forwarder(ctx.clone(), video, participant.identity().to_string(), publication.name().to_string());
+                            if let Some(old) = video_tasks.insert(publication.sid().to_string(), task) {
+                                old.abort();
+                            }
+                        }
+                    }
+                }
+                RoomEvent::TrackUnsubscribed { track: RemoteTrack::Video(_), publication, .. } => {
+                    if let Some(task) = video_tasks.remove(&publication.sid().to_string()) {
+                        task.abort();
                     }
                 }
                 other => {
                     lk_log_arc!(ctx.client, LkLogLevel::Trace, "Event: {:?}", other);
                 }
             }
+        }
+        for (_, task) in video_tasks {
+            task.abort();
         }
     });
 }
@@ -1091,6 +1217,8 @@ pub extern "C" fn lk_disconnect(client: *mut LkClientHandle) -> LkResult {
     lk_log!(g, LkLogLevel::Info, "Disconnected");
     g.audio_tracks.clear();
     g.default_audio_track_id = None;
+    // Closes each track's hand-off slot: captures on the remaining handles return 605.
+    g.video_tracks.clear();
     let conn_cb = if had_room { cb_copy(&g.connection_cb) } else { None };
     drop(g);
 
@@ -1675,4 +1803,700 @@ pub unsafe extern "C" fn lk_get_data_stats(
     };
     
     ok()
+}
+
+// --------- Video publishing ---------
+//
+// Host thread: validate, convert/copy into a fresh I420Buffer, post it to the track's
+// single-slot mailbox (latest wins). Worker thread: hand frames to NativeVideoSource,
+// whose capture path (adaptation, scaling) then never runs on the host thread. A tokio
+// task samples the sender's WebRTC stats once a second for lk_get_video_stats.
+
+struct PendingVideoFrame {
+    buffer: I420Buffer,
+    timestamp_us: i64,
+}
+
+struct VideoTrackShared {
+    width: u32,
+    height: u32,
+    mailbox: FrameMailbox<PendingVideoFrame>,
+    encoder: Mutex<Option<LkVideoStats>>,
+}
+
+struct VideoTrackHandleRef {
+    client: Arc<Mutex<ClientState>>,
+    track_id: u64,
+    shared: Arc<VideoTrackShared>,
+}
+
+pub struct LkVideoTrackHandle(VideoTrackHandleRef);
+
+struct VideoPipeline {
+    shared: Arc<VideoTrackShared>,
+    track: LocalVideoTrack,
+    worker: Option<std::thread::JoinHandle<()>>,
+    stats_task: JoinHandle<()>,
+}
+
+impl Drop for VideoPipeline {
+    fn drop(&mut self) {
+        self.shared.mailbox.close();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        self.stats_task.abort();
+    }
+}
+
+fn video_err((code, msg): VideoError) -> LkResult {
+    err(code, &msg)
+}
+
+fn black_i420(width: u32, height: u32) -> I420Buffer {
+    let mut buf = I420Buffer::new(width, height);
+    let (y, u, v) = buf.data_mut();
+    y.fill(16);
+    u.fill(128);
+    v.fill(128);
+    buf
+}
+
+/// Converts B,G,R,A bytes (libyuv calls this byte order "ARGB": little-endian 0xAARRGGBB).
+fn bgra_to_i420(src: &[u8], stride: u32, width: u32, height: u32) -> I420Buffer {
+    let mut buf = I420Buffer::new(width, height);
+    let (sy, su, sv) = buf.strides();
+    let (y, u, v) = buf.data_mut();
+    yuv_helper::argb_to_i420(src, stride, y, sy, u, su, v, sv, width as i32, height as i32);
+    buf
+}
+
+fn copy_plane(src: &[u8], src_stride: u32, dst: &mut [u8], dst_stride: u32, row_bytes: u32, rows: u32) {
+    let (ss, ds, rb) = (src_stride as usize, dst_stride as usize, row_bytes as usize);
+    for r in 0..rows as usize {
+        dst[r * ds..r * ds + rb].copy_from_slice(&src[r * ss..r * ss + rb]);
+    }
+}
+
+fn copy_i420(src: &I420Input, width: u32, height: u32) -> I420Buffer {
+    let mut buf = I420Buffer::new(width, height);
+    let (sy, su, sv) = buf.strides();
+    let (cw, ch) = ((width + 1) / 2, (height + 1) / 2);
+    let (y, u, v) = buf.data_mut();
+    copy_plane(src.y, src.stride_y, y, sy, width, height);
+    copy_plane(src.u, src.stride_u, u, su, cw, ch);
+    copy_plane(src.v, src.stride_v, v, sv, cw, ch);
+    buf
+}
+
+fn spawn_capture_worker(source: NativeVideoSource, shared: Arc<VideoTrackShared>) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name("lk-video-capture".into()).spawn(move || {
+        while let Some(f) = shared.mailbox.take() {
+            source.capture_frame(&VideoFrame {
+                rotation: VideoRotation::VideoRotation0,
+                timestamp_us: f.timestamp_us,
+                buffer: f.buffer,
+            });
+            shared.mailbox.mark_captured();
+        }
+    })
+}
+
+fn codec_from_mime(mime: &str) -> c_int {
+    match mime.to_ascii_lowercase().as_str() {
+        "video/vp8" => LK_VIDEO_CODEC_VP8,
+        "video/vp9" => LK_VIDEO_CODEC_VP9,
+        "video/av1" => LK_VIDEO_CODEC_AV1,
+        "video/h264" => LK_VIDEO_CODEC_H264,
+        _ => 0,
+    }
+}
+
+/// Encoder fields of LkVideoStats from one sender's stats report; None without video
+/// outbound-rtp entries (not negotiated yet, or between a reconnect's unpublish and republish).
+fn summarize_encoder_stats(stats: &[RtcStats]) -> Option<LkVideoStats> {
+    let mut out = LkVideoStats::default();
+    let mut largest: Option<&livekit::webrtc::stats::OutboundRtpStats> = None;
+    for s in stats {
+        if let RtcStats::OutboundRtp(o) = s {
+            if o.stream.kind != "video" {
+                continue;
+            }
+            out.frames_encoded += o.outbound.frames_encoded as u64;
+            out.key_frames_encoded += o.outbound.key_frames_encoded as u64;
+            out.frames_sent += o.outbound.frames_sent as u64;
+            out.target_bitrate_bps += o.outbound.target_bitrate;
+            if largest.map_or(true, |l| o.outbound.frame_width > l.outbound.frame_width) {
+                largest = Some(o);
+            }
+        }
+    }
+    let l = largest?;
+    out.encoder_stats_valid = 1;
+    out.encode_width = l.outbound.frame_width;
+    out.encode_height = l.outbound.frame_height;
+    out.encode_fps = l.outbound.frames_per_second;
+    out.quality_limitation = match l.outbound.quality_limitation_reason {
+        QualityLimitationReason::None => 0,
+        QualityLimitationReason::Cpu => 1,
+        QualityLimitationReason::Bandwidth => 2,
+        QualityLimitationReason::Other => 3,
+    };
+    out.codec = stats
+        .iter()
+        .find_map(|s| match s {
+            RtcStats::Codec(c) if c.rtc.id == l.stream.codec_id => Some(codec_from_mime(&c.codec.mime_type)),
+            _ => None,
+        })
+        .unwrap_or(0);
+    Some(out)
+}
+
+fn publish_options(p: &VideoTrackParams) -> TrackPublishOptions {
+    let codec = match p.codec {
+        VideoCodecKind::Vp8 => VideoCodec::VP8,
+        VideoCodecKind::Vp9 => VideoCodec::VP9,
+        VideoCodecKind::Av1 => VideoCodec::AV1,
+    };
+    let screen = p.source == VideoSourceKind::Screen;
+    let default = compute_appropriate_encoding(screen, p.width, p.height, codec);
+    TrackPublishOptions {
+        video_codec: codec,
+        video_encoding: Some(VideoEncoding {
+            max_bitrate: if p.max_bitrate_bps > 0 { p.max_bitrate_bps } else { default.max_bitrate },
+            max_framerate: if p.max_fps > 0.0 { p.max_fps } else { default.max_framerate },
+        }),
+        simulcast: p.simulcast,
+        source: if screen { TrackSource::Screenshare } else { TrackSource::Camera },
+        ..Default::default()
+    }
+}
+
+/// # Safety
+/// `config` is NULL or a valid LkVideoTrackConfig of at least `struct_size` bytes;
+/// `out_track` is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn lk_video_track_create(
+    client: *mut LkClientHandle,
+    config: *const LkVideoTrackConfig,
+    out_track: *mut *mut LkVideoTrackHandle,
+) -> LkResult {
+    if client.is_null() {
+        return err(1, "client null");
+    }
+    if out_track.is_null() {
+        return err(VIDEO_ERR_INVALID, "out_track null");
+    }
+    let params = match validate_video_config(config) {
+        Ok(p) => p,
+        Err(e) => return video_err(e),
+    };
+    // block_on below would panic on a runtime thread, which is where callbacks run.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return err(VIDEO_ERR_IN_CALLBACK, "lk_video_track_create cannot be called from an FFI callback; call it from your own thread");
+    }
+    let c = &*(client as *const Client);
+    let (participant, rt, generation) = {
+        let g = c.0.lock().unwrap();
+        let Some(room) = g.room.as_ref() else {
+            return err(VIDEO_ERR_NOT_CONNECTED, "not connected");
+        };
+        let state = room.connection_state();
+        if state != livekit::ConnectionState::Connected {
+            return err(VIDEO_ERR_NOT_CONNECTED, &format!("not connected: connection is {:?}", state));
+        }
+        (room.local_participant(), g.rt.clone(), g.gate.current())
+    };
+
+    let source = {
+        // NativeVideoSource::new spawns its placeholder-frame task with tokio::spawn.
+        let _rt = rt.enter();
+        NativeVideoSource::new(VideoResolution { width: params.width, height: params.height })
+    };
+    // Until the first capture, that task sends an uninitialised I420 buffer at 10 fps.
+    // One black frame now, before the track exists, ends it without anything being sent.
+    source.capture_frame(&VideoFrame {
+        rotation: VideoRotation::VideoRotation0,
+        timestamp_us: 0,
+        buffer: black_i420(params.width, params.height),
+    });
+
+    let shared = Arc::new(VideoTrackShared {
+        width: params.width,
+        height: params.height,
+        mailbox: FrameMailbox::default(),
+        encoder: Mutex::new(None),
+    });
+    let worker = match spawn_capture_worker(source.clone(), shared.clone()) {
+        Ok(w) => w,
+        Err(e) => return err(VIDEO_ERR_PUBLISH, &format!("could not start the capture thread: {e}")),
+    };
+    let track = LocalVideoTrack::create_video_track(&params.name, RtcVideoSource::Native(source));
+    let stats_task = rt.spawn({
+        let track = track.clone();
+        let shared = shared.clone();
+        async move {
+            let mut tick = interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                if let Ok(stats) = track.get_stats().await {
+                    if let Some(snapshot) = summarize_encoder_stats(&stats) {
+                        *shared.encoder.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+                    }
+                }
+            }
+        }
+    });
+    // From here the pipeline owns the worker and task: dropping it stops both.
+    let pipeline = VideoPipeline { shared: shared.clone(), track: track.clone(), worker: Some(worker), stats_task };
+
+    let opts = publish_options(&params);
+    if let Err(e) = rt.block_on(participant.publish_track(LocalTrack::Video(track), opts)) {
+        lk_log_arc!(c.0, LkLogLevel::Error, "Failed to publish video track '{}': {}", params.name, e);
+        return err(VIDEO_ERR_PUBLISH, &format!("video track publish failed: {e}"));
+    }
+
+    let mut g = c.0.lock().unwrap();
+    if g.gate.current() != generation {
+        // lk_disconnect ran while publishing; that room is closed.
+        drop(g);
+        drop(pipeline);
+        return err(VIDEO_ERR_NOT_CONNECTED, "disconnected while publishing the video track");
+    }
+    let track_id = g.next_video_track_id;
+    g.next_video_track_id = g.next_video_track_id.wrapping_add(1).max(1);
+    g.video_tracks.insert(track_id, pipeline);
+    lk_log!(g, LkLogLevel::Info, "Published video track '{}' ({}x{}, {:?}, simulcast={})", params.name, params.width, params.height, params.codec, params.simulcast);
+    drop(g);
+
+    *out_track = Box::into_raw(Box::new(LkVideoTrackHandle(VideoTrackHandleRef {
+        client: c.0.clone(),
+        track_id,
+        shared,
+    })));
+    ok()
+}
+
+/// # Safety
+/// `track` is NULL or a handle from lk_video_track_create that was not destroyed.
+#[no_mangle]
+pub unsafe extern "C" fn lk_video_track_destroy(track: *mut LkVideoTrackHandle) -> LkResult {
+    if track.is_null() {
+        return ok();
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return err(VIDEO_ERR_IN_CALLBACK, "lk_video_track_destroy cannot be called from an FFI callback; call it from your own thread");
+    }
+    let handle = Box::from_raw(track);
+    let (pipeline, participant, rt) = {
+        let mut g = handle.0.client.lock().unwrap_or_else(|e| e.into_inner());
+        let pipeline = g.video_tracks.remove(&handle.0.track_id);
+        (pipeline, g.room.as_ref().map(|r| r.local_participant()), g.rt.clone())
+    };
+    if let (Some(p), Some(participant)) = (pipeline.as_ref(), participant) {
+        // Read the sid now: a full reconnect republishes the track under a new one.
+        let sid = p.track.sid();
+        if let Err(e) = rt.block_on(participant.unpublish_track(&sid)) {
+            lk_log_arc!(handle.0.client, LkLogLevel::Warn, "Unpublishing video track {} failed: {}", sid, e);
+        }
+    }
+    drop(pipeline);
+    ok()
+}
+
+/// # Safety
+/// `track` is a live handle; `planes` follows the LkI420Planes contract in livekit_ffi.h.
+#[no_mangle]
+pub unsafe extern "C" fn lk_video_track_capture_i420(
+    track: *mut LkVideoTrackHandle,
+    planes: *const LkI420Planes,
+    capture_time_us: i64,
+) -> LkResult {
+    if track.is_null() {
+        return err(1, "track null");
+    }
+    let shared = &(*track).0.shared;
+    let input = match validate_i420_planes(planes, shared.width, shared.height) {
+        Ok(i) => i,
+        Err(e) => return video_err(e),
+    };
+    if shared.mailbox.is_closed() {
+        return err(VIDEO_ERR_CLOSED, "video track was closed by lk_disconnect");
+    }
+    let buffer = copy_i420(&input, shared.width, shared.height);
+    if !shared.mailbox.post(PendingVideoFrame { buffer, timestamp_us: capture_time_us }) {
+        return err(VIDEO_ERR_CLOSED, "video track was closed by lk_disconnect");
+    }
+    ok()
+}
+
+/// # Safety
+/// `track` is a live handle; `data` holds `stride * height` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lk_video_track_capture_bgra(
+    track: *mut LkVideoTrackHandle,
+    data: *const u8,
+    stride: u32,
+    width: u32,
+    height: u32,
+    capture_time_us: i64,
+) -> LkResult {
+    if track.is_null() {
+        return err(1, "track null");
+    }
+    let shared = &(*track).0.shared;
+    let src = match validate_bgra(data, stride, width, height, shared.width, shared.height) {
+        Ok(s) => s,
+        Err(e) => return video_err(e),
+    };
+    if shared.mailbox.is_closed() {
+        return err(VIDEO_ERR_CLOSED, "video track was closed by lk_disconnect");
+    }
+    let buffer = bgra_to_i420(src, stride, width, height);
+    if !shared.mailbox.post(PendingVideoFrame { buffer, timestamp_us: capture_time_us }) {
+        return err(VIDEO_ERR_CLOSED, "video track was closed by lk_disconnect");
+    }
+    ok()
+}
+
+/// # Safety
+/// `track` is a live handle; `out_stats` is NULL or points to a writable LkVideoStats.
+#[no_mangle]
+pub unsafe extern "C" fn lk_get_video_stats(track: *mut LkVideoTrackHandle, out_stats: *mut LkVideoStats) -> LkResult {
+    if track.is_null() {
+        return err(1, "track null");
+    }
+    let shared = &(*track).0.shared;
+    let mut stats = shared.encoder.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default();
+    stats.frames_captured = shared.mailbox.captured();
+    stats.frames_dropped = shared.mailbox.dropped();
+    match write_video_stats(out_stats, stats) {
+        Ok(()) => ok(),
+        Err(e) => video_err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+    use std::time::Instant;
+
+    fn code(r: LkResult) -> i32 {
+        let c = r.code;
+        unsafe { lk_free_str(r.message as *mut c_char) };
+        c
+    }
+
+    fn solid_bgra(width: u32, height: u32, bgra: [u8; 4]) -> Vec<u8> {
+        bgra.iter().copied().cycle().take((width * height * 4) as usize).collect()
+    }
+
+    fn near(actual: u8, expected: u8, tolerance: u8) -> bool {
+        actual.abs_diff(expected) <= tolerance
+    }
+
+    #[test]
+    fn bgra_to_i420_converts_solid_colours() {
+        // BT.601 limited range, as libyuv's ARGBToI420 computes it.
+        let cases: [([u8; 4], (u8, u8, u8)); 5] = [
+            ([0, 0, 255, 255], (82, 90, 240)),    // red
+            ([0, 255, 0, 255], (145, 54, 34)),    // green
+            ([255, 0, 0, 255], (41, 240, 110)),   // blue
+            ([255, 255, 255, 0], (235, 128, 128)), // white; alpha ignored
+            ([0, 0, 0, 255], (16, 128, 128)),     // black
+        ];
+        for (bgra, (ey, eu, ev)) in cases {
+            // Odd size and a padded stride exercise the chroma rounding and stride handling.
+            let (w, h, stride) = (9u32, 5u32, 9 * 4 + 12);
+            let mut src = vec![0xAAu8; (stride * h) as usize];
+            for row in 0..h as usize {
+                for col in 0..w as usize {
+                    let o = row * stride as usize + col * 4;
+                    src[o..o + 4].copy_from_slice(&bgra);
+                }
+            }
+            let buf = bgra_to_i420(&src, stride, w, h);
+            let (y, u, v) = buf.data();
+            assert!(near(y[0], ey, 2) && near(u[0], eu, 2) && near(v[0], ev, 2), "{bgra:?}: got {} {} {}", y[0], u[0], v[0]);
+            let (sy, _, _) = buf.strides();
+            assert!(near(y[(h as usize - 1) * sy as usize + w as usize - 1], ey, 2), "{bgra:?}: last pixel");
+        }
+    }
+
+    #[test]
+    fn copy_i420_honours_strides() {
+        let (w, h) = (5u32, 3u32);
+        let (sy, sc) = (8u32, 4u32);
+        let y: Vec<u8> = (0..sy * h).map(|i| i as u8).collect();
+        let u: Vec<u8> = (0..sc * 2).map(|i| 100 + i as u8).collect();
+        let v: Vec<u8> = (0..sc * 2).map(|i| 200 + i as u8).collect();
+        let input = I420Input { y: &y, u: &u, v: &v, stride_y: sy, stride_u: sc, stride_v: sc };
+        let buf = copy_i420(&input, w, h);
+        let (dy, du, dv) = buf.data();
+        let (dsy, dsu, _) = buf.strides();
+        for r in 0..h as usize {
+            assert_eq!(&dy[r * dsy as usize..r * dsy as usize + 5], &y[r * 8..r * 8 + 5]);
+        }
+        for r in 0..2usize {
+            assert_eq!(&du[r * dsu as usize..r * dsu as usize + 3], &u[r * 4..r * 4 + 3]);
+            assert_eq!(&dv[r * dsu as usize..r * dsu as usize + 3], &v[r * 4..r * 4 + 3]);
+        }
+    }
+
+    /// The BGRA entry point converts on the caller's thread and hands frames to the worker,
+    /// which feeds a real NativeVideoSource; no server needed.
+    #[test]
+    fn bgra_capture_hands_off_to_the_worker() {
+        let (w, h) = (64u32, 32u32);
+        let rt = runtime();
+        let source = {
+            let _rt = rt.enter();
+            NativeVideoSource::new(VideoResolution { width: w, height: h })
+        };
+        let shared = Arc::new(VideoTrackShared {
+            width: w,
+            height: h,
+            mailbox: FrameMailbox::default(),
+            encoder: Mutex::new(None),
+        });
+        let worker = spawn_capture_worker(source, shared.clone()).unwrap();
+        let client = lk_client_create();
+        let track = Box::into_raw(Box::new(LkVideoTrackHandle(VideoTrackHandleRef {
+            client: unsafe { (*(client as *const Client)).0.clone() },
+            track_id: 0,
+            shared: shared.clone(),
+        })));
+
+        let frame = solid_bgra(w, h, [0, 0, 255, 255]);
+        const FRAMES: u64 = 200;
+        unsafe {
+            assert_eq!(code(lk_video_track_capture_bgra(track, frame.as_ptr(), w * 4, w, h + 1, 0)), VIDEO_ERR_INVALID);
+            for i in 0..FRAMES {
+                assert_eq!(code(lk_video_track_capture_bgra(track, frame.as_ptr(), w * 4, w, h, i as i64 * 33_333)), 0);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shared.mailbox.captured() + shared.mailbox.dropped() < FRAMES {
+            assert!(Instant::now() < deadline, "worker did not drain the mailbox");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut stats = LkVideoStats { struct_size: std::mem::size_of::<LkVideoStats>() as u32, ..Default::default() };
+        unsafe { assert_eq!(code(lk_get_video_stats(track, &mut stats)), 0) };
+        assert!(stats.frames_captured >= 1);
+        assert_eq!(stats.frames_captured + stats.frames_dropped, FRAMES);
+        assert_eq!(stats.encoder_stats_valid, 0);
+
+        // What lk_disconnect does to a pipeline: later captures report the closed track.
+        shared.mailbox.close();
+        worker.join().unwrap();
+        unsafe {
+            assert_eq!(code(lk_video_track_capture_bgra(track, frame.as_ptr(), w * 4, w, h, 0)), VIDEO_ERR_CLOSED);
+            assert_eq!(code(lk_video_track_destroy(track)), 0);
+        }
+        lk_client_destroy(client);
+    }
+
+    #[test]
+    fn encoder_stats_sum_layers_and_resolve_the_codec() {
+        use livekit::webrtc::stats::{CodecStats, OutboundRtpStats};
+        let layer = |w: u32, encoded: u32, codec_id: &str, limit| {
+            let mut o = OutboundRtpStats::default();
+            o.stream.kind = "video".into();
+            o.stream.codec_id = codec_id.into();
+            o.outbound.frame_width = w;
+            o.outbound.frame_height = w / 2;
+            o.outbound.frames_encoded = encoded;
+            o.outbound.frames_sent = encoded;
+            o.outbound.key_frames_encoded = 1;
+            o.outbound.target_bitrate = 1000.0;
+            o.outbound.frames_per_second = 30.0;
+            o.outbound.quality_limitation_reason = limit;
+            RtcStats::OutboundRtp(o)
+        };
+        let mut codec = CodecStats::default();
+        codec.rtc.id = "c1".into();
+        codec.codec.mime_type = "video/VP9".into();
+        let stats = vec![
+            layer(320, 10, "c1", QualityLimitationReason::None),
+            layer(1280, 20, "c1", QualityLimitationReason::Cpu),
+            RtcStats::Codec(codec),
+        ];
+        let s = summarize_encoder_stats(&stats).unwrap();
+        assert_eq!(s.encoder_stats_valid, 1);
+        assert_eq!((s.frames_encoded, s.frames_sent, s.key_frames_encoded), (30, 30, 2));
+        assert_eq!(s.target_bitrate_bps, 2000.0);
+        assert_eq!((s.encode_width, s.encode_height), (1280, 640));
+        assert_eq!(s.quality_limitation, 1);
+        assert_eq!(s.codec, LK_VIDEO_CODEC_VP9);
+        assert!(summarize_encoder_stats(&[]).is_none());
+    }
+
+    // ---- End to end against a LiveKit server (skipped unless configured) ----
+
+    struct Received {
+        frames: AtomicU32,
+        width: AtomicU32,
+        height: AtomicU32,
+        center_y: AtomicU32,
+        names_ok: AtomicU32,
+        reconnected: AtomicU32,
+    }
+
+    /// Counts Reconnecting -> Connected transitions of the publisher.
+    extern "C" fn on_publisher_state(user: *mut c_void, state: LkConnectionState, _reason: c_int, _msg: *const c_char) {
+        static RECONNECTING: AtomicU32 = AtomicU32::new(0);
+        let r = unsafe { &*(user as *const Received) };
+        match state {
+            LkConnectionState::Reconnecting => RECONNECTING.store(1, Ordering::Relaxed),
+            LkConnectionState::Connected if RECONNECTING.swap(0, Ordering::Relaxed) == 1 => {
+                r.reconnected.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    extern "C" fn on_video(user: *mut c_void, participant: *const c_char, track: *const c_char, frame: *const LkVideoFrameI420) {
+        let r = unsafe { &*(user as *const Received) };
+        let f = unsafe { &*frame };
+        let participant = unsafe { CStr::from_ptr(participant) }.to_str().unwrap_or("");
+        let track = unsafe { CStr::from_ptr(track) }.to_str().unwrap_or("");
+        if participant == "video-pub" && track == "e2e-video" {
+            r.names_ok.store(1, Ordering::Relaxed);
+        }
+        let y = unsafe { *f.y.add((f.height / 2 * f.stride_y + f.width / 2) as usize) };
+        r.width.store(f.width, Ordering::Relaxed);
+        r.height.store(f.height, Ordering::Relaxed);
+        r.center_y.store(y as u32, Ordering::Relaxed);
+        r.frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn server() -> Option<(String, String, String)> {
+        let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Some((get("LK_TEST_SERVER_URL")?, get("LK_TEST_API_KEY")?, get("LK_TEST_API_SECRET")?))
+    }
+
+    fn token(key: &str, secret: &str, room: &str, identity: &str) -> CString {
+        let jwt = livekit_api::access_token::AccessToken::with_api_key(key, secret)
+            .with_identity(identity)
+            .with_grants(livekit_api::access_token::VideoGrants { room_join: true, room: room.into(), ..Default::default() })
+            .to_jwt()
+            .unwrap();
+        CString::new(jwt).unwrap()
+    }
+
+    /// Pushes frames for up to `secs` until `target` more frames have arrived.
+    fn pump(track: *mut LkVideoTrackHandle, frame: &[u8], w: u32, h: u32, received: &Received, target: u32, secs: u64) -> u32 {
+        let start = received.frames.load(Ordering::Relaxed);
+        let begin = Instant::now();
+        while begin.elapsed() < Duration::from_secs(secs) && received.frames.load(Ordering::Relaxed) - start < target {
+            let ts = begin.elapsed().as_micros() as i64 + 1;
+            assert_eq!(code(unsafe { lk_video_track_capture_bgra(track, frame.as_ptr(), w * 4, w, h, ts) }), 0);
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        received.frames.load(Ordering::Relaxed) - start
+    }
+
+    fn loopback(url: &str, key: &str, secret: &str, codec: c_int) {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let room = format!("ffi-video-{}-{}-{}", codec, std::process::id(), nanos);
+        let url_c = CString::new(url).unwrap();
+        let received = Box::new(Received {
+            frames: AtomicU32::new(0),
+            width: AtomicU32::new(0),
+            height: AtomicU32::new(0),
+            center_y: AtomicU32::new(0),
+            names_ok: AtomicU32::new(0),
+            reconnected: AtomicU32::new(0),
+        });
+        let sub = lk_client_create();
+        let publ = lk_client_create();
+        unsafe {
+            assert_eq!(code(lk_client_set_video_callback(sub, Some(on_video), &*received as *const Received as *mut c_void)), 0);
+            let t = token(key, secret, &room, "video-sub");
+            assert_eq!(code(lk_connect_with_role(sub, url_c.as_ptr(), t.as_ptr(), LkRole::Subscriber)), 0);
+            assert_eq!(code(lk_set_connection_callback(publ, Some(on_publisher_state), &*received as *const Received as *mut c_void)), 0);
+            let t = token(key, secret, &room, "video-pub");
+            assert_eq!(code(lk_connect_with_role(publ, url_c.as_ptr(), t.as_ptr(), LkRole::Publisher)), 0);
+
+            let (w, h) = (320u32, 240u32);
+            let name = CString::new("e2e-video").unwrap();
+            let mut cfg = LkVideoTrackConfig {
+                struct_size: std::mem::size_of::<LkVideoTrackConfig>() as u32,
+                track_name: name.as_ptr(),
+                width: w,
+                height: h,
+                max_fps: 30.0,
+                max_bitrate_bps: 0,
+                codec: LK_VIDEO_CODEC_H264,
+                simulcast: 0,
+                source: LK_VIDEO_SOURCE_CAMERA,
+            };
+            let mut track: *mut LkVideoTrackHandle = ptr::null_mut();
+            assert_eq!(code(lk_video_track_create(publ, &cfg, &mut track)), VIDEO_ERR_CODEC);
+            cfg.codec = codec;
+            assert_eq!(code(lk_video_track_create(publ, &cfg, &mut track)), 0);
+
+            let red = solid_bgra(w, h, [0, 0, 255, 255]);
+            let got = pump(track, &red, w, h, &received, 30, 15);
+            assert!(got >= 30, "codec {codec}: only {got} frames arrived");
+            assert_eq!((received.width.load(Ordering::Relaxed), received.height.load(Ordering::Relaxed)), (w, h));
+            assert_eq!(received.names_ok.load(Ordering::Relaxed), 1, "participant / track names");
+            let y = received.center_y.load(Ordering::Relaxed) as u8;
+            assert!(near(y, 82, 12), "codec {codec}: centre luma {y}, expected about 82 (red)");
+
+            let mut stats = LkVideoStats { struct_size: std::mem::size_of::<LkVideoStats>() as u32, ..Default::default() };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert_eq!(code(lk_get_video_stats(track, &mut stats)), 0);
+                if stats.encoder_stats_valid == 1 || Instant::now() > deadline {
+                    break;
+                }
+                pump(track, &red, w, h, &received, 1, 1);
+            }
+            println!("codec {codec}: {stats:?}");
+            assert!(stats.frames_captured > 0);
+            assert_eq!(stats.encoder_stats_valid, 1, "no encoder stats");
+            assert_eq!(stats.codec, codec, "negotiated codec");
+            assert!(stats.frames_encoded > 0);
+
+            // SDK-driven reconnect: the server drops the publisher's session without a leave,
+            // the SDK reconnects and republishes the track, and frames keep flowing.
+            {
+                // Taken out of the state so no FFI lock is held while the request is sent.
+                let c = &*(publ as *const Client);
+                let (room, rt) = {
+                    let mut g = c.0.lock().unwrap();
+                    (g.room.take().unwrap(), g.rt.clone())
+                };
+                rt.block_on(room.simulate_scenario(livekit::SimulateScenario::SignalReconnect)).unwrap();
+                c.0.lock().unwrap().room = Some(room);
+            }
+            let got = pump(track, &red, w, h, &received, 30, 30);
+            assert_eq!(received.reconnected.load(Ordering::Relaxed), 1, "codec {codec}: publisher did not report Reconnecting -> Connected");
+            assert!(got >= 30, "codec {codec}: only {got} frames after the SDK reconnect");
+
+            // Own disconnect closes the track; the handle still has to be destroyed.
+            assert_eq!(code(lk_disconnect(publ)), 0);
+            assert_eq!(code(lk_video_track_capture_bgra(track, red.as_ptr(), w * 4, w, h, 0)), VIDEO_ERR_CLOSED);
+            assert_eq!(code(lk_video_track_destroy(track)), 0);
+            assert_eq!(code(lk_disconnect(sub)), 0);
+        }
+        lk_client_destroy(publ);
+        lk_client_destroy(sub);
+        drop(received);
+    }
+
+    /// Needs LK_TEST_SERVER_URL, LK_TEST_API_KEY and LK_TEST_API_SECRET (for example a
+    /// local `livekit-server --dev`); without them it passes without doing anything.
+    #[test]
+    fn e2e_video_loopback() {
+        let Some((url, key, secret)) = server() else {
+            eprintln!("e2e_video_loopback skipped: set LK_TEST_SERVER_URL, LK_TEST_API_KEY, LK_TEST_API_SECRET");
+            return;
+        };
+        for codec in [LK_VIDEO_CODEC_VP8, LK_VIDEO_CODEC_VP9, LK_VIDEO_CODEC_AV1] {
+            loopback(&url, &key, &secret, codec);
+        }
+    }
 }
