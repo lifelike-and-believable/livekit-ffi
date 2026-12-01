@@ -195,5 +195,24 @@ Contributions are welcome! Please:
 
 ## License
 
-MIT
+MIT (see `LICENSE`). Third-party components are covered under "Third-party notices" below.
+
+## Third-party notices
+
+Every release zip (SDK and plugin layout) carries the notices for what is compiled into `livekit_ffi.dll`. Keep them with the DLL when you redistribute it.
+
+| File in the zip | Content | Where it comes from |
+|---|---|---|
+| `LICENSE` | livekit_ffi (MIT) | this repository |
+| `NOTICE.md` | ties the files together | this repository |
+| `THIRD_PARTY_LICENSES_RUST.md` | every Rust crate in the DLL, licence texts, and the NOTICE files the crates ship (Apache-2.0 4(d)) | generated in CI by [cargo-about](https://github.com/EmbarkStudios/cargo-about) from `Cargo.lock` (`livekit_ffi/about.toml`, `livekit_ffi/about.hbs`, `tools/generate-rust-licenses.ps1`) |
+| `THIRD_PARTY_LICENSES_LIBWEBRTC.md` | libwebrtc and its bundled components (webrtc BSD-3-Clause, abseil, BoringSSL, opus, libvpx, libaom, dav1d, libyuv, zlib, ...) | `LICENSE.md` copied from the pinned libwebrtc zip (`libwebrtc.lock.json`) by `tools/package.ps1` and `tools/package-plugin.ps1` |
+
+In the SDK zip they sit at the root; in the plugin layout they sit in `ThirdParty/livekit_ffi/`.
+
+The Rust licence step fails the build when a dependency has a licence that is not in the `accepted` list in `livekit_ffi/about.toml` (it targets `x86_64-pc-windows-msvc` with `--features with_livekit`, the tree the shipped DLL is built from). Review the new licence, then either add it there or drop the dependency. Copyleft licences (GPL, LGPL, AGPL, MPL) are not accepted by default.
+
+The packaging scripts refuse to package without these files. For a local build that will not be released, pass `-SkipNotices`. To generate the Rust file locally: `cargo install cargo-about --locked --features cli` (needs Rust 1.88 or newer), then `pwsh tools/generate-rust-licenses.ps1`.
+
+The pinned libwebrtc zip contains `LICENSE.md` but no separate `PATENTS` file; the notices carry the BSD licence text for webrtc but not Google's patent grant text.
 

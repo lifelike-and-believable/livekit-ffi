@@ -1,10 +1,15 @@
 Param(
   [string]$CrateDir = "livekit_ffi",
   [string]$OutDir = "artifacts/plugin-windows-x64",
-  [string]$ThirdPartyName = "livekit_ffi"
+  [string]$ThirdPartyName = "livekit_ffi",
+  [string]$RustNoticesDir = "artifacts/notices",
+  [string]$WebrtcDir = $env:LK_CUSTOM_WEBRTC,
+  [switch]$SkipNotices
 )
 
 $ErrorActionPreference = "Stop"
+
+. (Join-Path $PSScriptRoot "notices.ps1")
 
 function Info($msg) { Write-Host $msg -ForegroundColor Cyan }
 function Warn($msg) { Write-Warning $msg }
@@ -54,5 +59,12 @@ $dll = Join-Path $TargetDir "livekit_ffi.dll"
 $pdb = Join-Path $TargetDir "livekit_ffi.pdb"
 if (Test-Path $dll) { Copy-Item $dll -Destination $OutBin -Force } else { Warn "[package-plugin] Missing $dll" }
 if (Test-Path $pdb) { Copy-Item $pdb -Destination $OutBin -Force } else { Warn "[package-plugin] Missing $pdb" }
+
+if ($SkipNotices) {
+  Warn "[package-plugin] -SkipNotices: this package has no licence notices and must not be released"
+} else {
+  Info "[package-plugin] Copying licence notices -> $OutThirdParty"
+  Copy-ThirdPartyNotices -RepoRoot $RepoRoot -Dest $OutThirdParty -RustNoticesDir $RustNoticesDir -WebrtcDir $WebrtcDir
+}
 
 Info "[package-plugin] Done -> $OutDir"
