@@ -47,6 +47,13 @@ rtrb = { version = "0.3", optional = true }
 futures = { version = "0.3", optional = true }
 
 # ───────────────────────────────────────────────
+# Vendored SDK crates (see ../vendor/README.md)
+# ───────────────────────────────────────────────
+[patch.crates-io]
+webrtc-sys = { path = "../vendor/webrtc-sys" }
+libwebrtc  = { path = "../vendor/libwebrtc" }
+
+# ───────────────────────────────────────────────
 # Build profile
 # ───────────────────────────────────────────────
 [profile.release]
