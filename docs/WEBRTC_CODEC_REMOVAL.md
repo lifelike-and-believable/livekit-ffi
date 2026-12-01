@@ -4,9 +4,11 @@
 
 The shipped `livekit_ffi.dll` links ffmpeg (`libavcodec` / `libavutil`, LGPL)
 and OpenH264 (`WelsEnc`, covered by Cisco's binary patent grant). Neither is
-reachable: the C ABI in `livekit_ffi/include/livekit_ffi.h` offers video only as
-VP8, VP9 and AV1, which libwebrtc handles without ffmpeg, and refuses H.264
-(error 602).
+reachable: libwebrtc's own encoders and decoders in the C ABI
+(`livekit_ffi/include/livekit_ffi.h`) are VP8, VP9 and AV1, which need no ffmpeg.
+H.264 is **host-only**: it is offered only when the application registers its own
+H.264 encoder or decoder (an OS or GPU vendor codec, see "Host codecs (Path B)" in
+[FFI_API_GUIDE.md](FFI_API_GUIDE.md)). Without one, H.264 tracks are refused with 602.
 
 Unreachable is not a defense — LGPL obligations attach to distributing the
 bytes. Because nothing calls into them, removal costs zero functionality.
@@ -83,12 +85,44 @@ runtime `SupportedH264DecoderCodecs()` returns empty, H.264 is never negotiated,
 and `H264Decoder::Create()` is never reached — the `RTC_DCHECK_NOTREACHED()`
 does not fire.
 
-**No fork or patch of `webrtc-sys` is required.**
+**No fork or patch of `webrtc-sys` is required** to remove the codecs. The
+`webrtc-sys` copy in `vendor/` carries patches for host codecs (below and
+[`vendor/README.md`](../vendor/README.md)), but none of them is needed for the removal.
 
 The define also propagates correctly. `webrtc-sys-build::webrtc_defines()`
 scrapes `-D` flags from the first line of the artifact's `webrtc.ninja`; with
 `rtc_use_h264=false`, WebRTC's root `BUILD.gn` never adds `WEBRTC_USE_H264`, so
 `webrtc-sys`'s own encoder guard compiles the OpenH264 adapter out.
+
+## H.264 from host encoders (Path B)
+
+H.264 comes back without H.264 code in the library. The vendored `webrtc-sys` adds
+`HostVideoEncoderFactory` / `HostVideoDecoderFactory` (`src/host_video_codec.cpp`).
+They offer H.264 (Constrained Baseline `42e01f`, `packetization-mode=1`) only while
+the application has registered an H.264 encoder or decoder through
+`lk_register_video_encoder` / `lk_register_video_decoder`, and they call the
+application for every frame. What the library itself still contains for H.264 is
+codec-independent protocol code, all part of libwebrtc's RTP and SDP modules and built
+whatever `rtc_use_h264` says:
+
+- the SDP format helpers (`api/video_codecs/h264_profile_level_id`,
+  `media/base/media_constants`);
+- the RTP packetizer and depacketizer (`modules/rtp_rtcp/source/rtp_format_h264.cc`,
+  `video_rtp_depacketizer_h264.cc`), which split and join NAL units without decoding;
+- the bitstream parsers that read SPS/PPS headers and slice QP
+  (`common_video/h264/`).
+
+The decoder side is the same: `H264Decoder::Create()` from `h264.cc` is still never
+reached, because the host factory comes first in `factories_` and the built-in factory
+offers no H.264 formats.
+
+The codec scan above stays the gate: the release DLL must keep zero hits.
+
+Tests run on the Linux prebuilt, which does have OpenH264 and ffmpeg. To get the
+behaviour of an `rtc_use_h264=false` build, they call `webrtc::DisableRtcUseH264()`
+(through `lkw_disable_builtin_h264`), which makes `h264.cc` report H.264 unsupported.
+That H.264 tracks still negotiate with only a host codec has been checked this way on
+Linux, not with a real `rtc_use_h264=false` Windows build.
 
 ### On `ffmpeg_branding`
 
