@@ -12,7 +12,10 @@ mod backend_stub;
 mod video_common;
 
 pub use backend::*;
-pub use video_common::{LkI420Planes, LkVideoFrameI420, LkVideoStats, LkVideoTrackConfig};
+pub use video_common::{
+    LkEncodedInfo, LkEncoderInfo, LkEncoderSettings, LkI420Planes, LkI420PlanesMut, LkVideoDecoderCallbacks,
+    LkVideoEncoderCallbacks, LkVideoFrameI420, LkVideoStats, LkVideoTrackConfig,
+};
 
 /// See LK_ABI_VERSION in livekit_ffi.h.
 #[no_mangle]
