@@ -2,7 +2,10 @@
 
 use std::os::raw::{c_char, c_int, c_void, c_float};
 use std::ffi::CString;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::video_common::*;
 
 #[repr(C)]
 pub struct LkResult { pub code: c_int, pub message: *const c_char }
@@ -309,4 +312,150 @@ pub extern "C" fn lk_audio_track_publish_pcm_i16(
         lossy_dropped: 0,
     };
     ok()
+}
+
+// --------- Video (validates like the LiveKit backend; frames go nowhere) ---------
+
+pub struct LkVideoTrackHandle {
+    width: u32,
+    height: u32,
+    captured: AtomicU64,
+}
+
+fn video_err((code, msg): VideoError) -> LkResult { err(&msg, code) }
+
+/// # Safety
+/// `config` is NULL or a valid LkVideoTrackConfig of at least `struct_size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lk_video_track_create(
+    client: *mut LkClientHandle,
+    config: *const LkVideoTrackConfig,
+    out_track: *mut *mut LkVideoTrackHandle,
+) -> LkResult {
+    if client.is_null() { return err("client null", 1); }
+    if out_track.is_null() { return err("out_track null", VIDEO_ERR_INVALID); }
+    let params = match validate_video_config(config) {
+        Ok(p) => p,
+        Err(e) => return video_err(e),
+    };
+    let c = &*(client as *const Client);
+    if !c.0.lock().unwrap().connected { return err("not connected", VIDEO_ERR_NOT_CONNECTED); }
+    *out_track = Box::into_raw(Box::new(LkVideoTrackHandle {
+        width: params.width,
+        height: params.height,
+        captured: AtomicU64::new(0),
+    }));
+    ok()
+}
+
+/// # Safety
+/// `track` is NULL or a handle from lk_video_track_create that was not destroyed.
+#[no_mangle]
+pub unsafe extern "C" fn lk_video_track_destroy(track: *mut LkVideoTrackHandle) -> LkResult {
+    if !track.is_null() {
+        drop(Box::from_raw(track));
+    }
+    ok()
+}
+
+/// # Safety
+/// `track` is a live handle; `planes` follows the LkI420Planes contract in livekit_ffi.h.
+#[no_mangle]
+pub unsafe extern "C" fn lk_video_track_capture_i420(
+    track: *mut LkVideoTrackHandle,
+    planes: *const LkI420Planes,
+    _capture_time_us: i64,
+) -> LkResult {
+    if track.is_null() { return err("track null", 1); }
+    let t = &*track;
+    if let Err(e) = validate_i420_planes(planes, t.width, t.height) { return video_err(e); }
+    t.captured.fetch_add(1, Ordering::Relaxed);
+    ok()
+}
+
+/// # Safety
+/// `track` is a live handle; `data` holds `stride * height` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lk_video_track_capture_bgra(
+    track: *mut LkVideoTrackHandle,
+    data: *const u8,
+    stride: u32,
+    width: u32,
+    height: u32,
+    _capture_time_us: i64,
+) -> LkResult {
+    if track.is_null() { return err("track null", 1); }
+    let t = &*track;
+    if let Err(e) = validate_bgra(data, stride, width, height, t.width, t.height) { return video_err(e); }
+    t.captured.fetch_add(1, Ordering::Relaxed);
+    ok()
+}
+
+/// # Safety
+/// `track` is a live handle; `out_stats` is NULL or points to a writable LkVideoStats.
+#[no_mangle]
+pub unsafe extern "C" fn lk_get_video_stats(track: *mut LkVideoTrackHandle, out_stats: *mut LkVideoStats) -> LkResult {
+    if track.is_null() { return err("track null", 1); }
+    let stats = LkVideoStats { frames_captured: (*track).captured.load(Ordering::Relaxed), ..Default::default() };
+    match write_video_stats(out_stats, stats) {
+        Ok(()) => ok(),
+        Err(e) => video_err(e),
+    }
+}
+
+#[no_mangle] pub extern "C" fn lk_client_set_video_callback(
+    client:*mut LkClientHandle,
+    _cb: Option<LkVideoFrameCallback>,
+    _user: *mut c_void
+) -> LkResult {
+    if client.is_null() { return err("client null", 1); }
+    ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(w: u32, h: u32, codec: c_int) -> LkVideoTrackConfig {
+        LkVideoTrackConfig {
+            struct_size: std::mem::size_of::<LkVideoTrackConfig>() as u32,
+            track_name: std::ptr::null(),
+            width: w,
+            height: h,
+            max_fps: 0.0,
+            max_bitrate_bps: 0,
+            codec,
+            simulcast: 0,
+            source: LK_VIDEO_SOURCE_CAMERA,
+        }
+    }
+
+    fn free(r: LkResult) -> i32 {
+        let code = r.code;
+        unsafe { lk_free_str(r.message as *mut c_char) };
+        code
+    }
+
+    #[test]
+    fn video_track_round_trip() {
+        let client = lk_client_create();
+        let mut track: *mut LkVideoTrackHandle = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(free(lk_video_track_create(client, &config(4, 2, LK_VIDEO_CODEC_VP8), &mut track)), VIDEO_ERR_NOT_CONNECTED);
+            let url = std::ffi::CString::new("ws://stub").unwrap();
+            assert_eq!(free(lk_connect(client, url.as_ptr(), url.as_ptr())), 0);
+            assert_eq!(free(lk_video_track_create(client, &config(0, 4, LK_VIDEO_CODEC_VP8), &mut track)), VIDEO_ERR_INVALID);
+            assert_eq!(free(lk_video_track_create(client, &config(4, 4, LK_VIDEO_CODEC_H264), &mut track)), VIDEO_ERR_CODEC);
+            assert!(track.is_null());
+            assert_eq!(free(lk_video_track_create(client, &config(4, 2, LK_VIDEO_CODEC_VP8), &mut track)), 0);
+            let bgra = [0u8; 4 * 4 * 2];
+            assert_eq!(free(lk_video_track_capture_bgra(track, bgra.as_ptr(), 16, 4, 2, 0)), 0);
+            assert_eq!(free(lk_video_track_capture_bgra(track, bgra.as_ptr(), 16, 4, 3, 0)), VIDEO_ERR_INVALID);
+            let mut stats = LkVideoStats { struct_size: std::mem::size_of::<LkVideoStats>() as u32, ..Default::default() };
+            assert_eq!(free(lk_get_video_stats(track, &mut stats)), 0);
+            assert_eq!(stats.frames_captured, 1);
+            assert_eq!(free(lk_video_track_destroy(track)), 0);
+        }
+        lk_client_destroy(client);
+    }
 }
