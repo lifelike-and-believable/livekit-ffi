@@ -197,7 +197,7 @@ Contributions are welcome! Please:
 
 ## License
 
-MIT (see `LICENSE`). Third-party components are covered under "Third-party notices" below.
+The `livekit_ffi` crate and its C header are MIT (see `LICENSE`). The LiveKit SDK crates it links, including the modified copies of `webrtc-sys` and `libwebrtc` in `vendor/`, stay under Apache-2.0 (see `NOTICE.md` and `vendor/README.md`). Other third-party components are covered under "Third-party notices" below.
 
 ## Third-party notices
 
@@ -205,7 +205,7 @@ Every release zip (SDK and plugin layout) carries the notices for what is compil
 
 | File in the zip | Content | Where it comes from |
 |---|---|---|
-| `LICENSE` | livekit_ffi (MIT) | this repository |
+| `LICENSE` | livekit_ffi's own source (MIT) | this repository |
 | `NOTICE.md` | ties the files together | this repository |
 | `THIRD_PARTY_LICENSES_RUST.md` | every Rust crate in the DLL, licence texts, and the NOTICE files the crates ship (Apache-2.0 4(d)) | generated in CI by [cargo-about](https://github.com/EmbarkStudios/cargo-about) from `Cargo.lock` (`livekit_ffi/about.toml`, `livekit_ffi/about.hbs`, `tools/generate-rust-licenses.ps1`) |
 | `THIRD_PARTY_LICENSES_LIBWEBRTC.md` | libwebrtc and its bundled components (webrtc BSD-3-Clause, abseil, BoringSSL, opus, libvpx, libaom, dav1d, libyuv, zlib, ...) | `LICENSE.md` copied from the pinned libwebrtc zip (`libwebrtc.lock.json`) by `tools/package.ps1` and `tools/package-plugin.ps1` |
