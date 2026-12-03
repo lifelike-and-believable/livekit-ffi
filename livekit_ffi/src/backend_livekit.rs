@@ -2322,8 +2322,15 @@ mod tests {
     use std::sync::atomic::AtomicU32;
     use std::time::Instant;
 
+    /// The result's code. A failure's message goes to stderr, so a failed assertion in CI
+    /// shows why; anything from a token on is cut, since the message can quote the join URL.
     fn code(r: LkResult) -> i32 {
         let c = r.code;
+        if c != 0 && !r.message.is_null() {
+            let msg = unsafe { CStr::from_ptr(r.message) }.to_string_lossy().into_owned();
+            let cut = ["access_token", "eyJ"].iter().filter_map(|p| msg.find(p)).min().unwrap_or(msg.len());
+            eprintln!("LkResult {c}: {}{}", &msg[..cut], if cut < msg.len() { "[cut]" } else { "" });
+        }
         unsafe { lk_free_str(r.message as *mut c_char) };
         c
     }
