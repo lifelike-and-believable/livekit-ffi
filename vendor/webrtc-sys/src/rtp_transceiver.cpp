@@ -1,5 +1,6 @@
 /*
  * Copyright 2025 LiveKit, Inc.
+ * Modified by Lifelike & Believable, 2026: see vendor/README.md.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,6 +17,9 @@
 
 #include "livekit/rtp_transceiver.h"
 
+#include <algorithm>
+
+#include "absl/strings/match.h"
 #include "api/peer_connection_interface.h"
 #include "api/scoped_refptr.h"
 
@@ -39,10 +43,12 @@ webrtc::RtpTransceiverInit to_native_rtp_transceiver_init(
 RtpTransceiver::RtpTransceiver(
     std::shared_ptr<RtcRuntime> rtc_runtime,
     webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> transceiver,
-    webrtc::scoped_refptr<webrtc::PeerConnectionInterface> peer_connection)
+    webrtc::scoped_refptr<webrtc::PeerConnectionInterface> peer_connection,
+    webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> pc_factory)
     : rtc_runtime_(rtc_runtime),
       transceiver_(std::move(transceiver)),
-      peer_connection_(std::move(peer_connection)) {}
+      peer_connection_(std::move(peer_connection)),
+      pc_factory_(std::move(pc_factory)) {}
 
 MediaType RtpTransceiver::media_type() const {
   return static_cast<MediaType>(transceiver_->media_type());
@@ -107,6 +113,45 @@ void RtpTransceiver::set_codec_preferences(
 
   for (auto codec : codecs)
     std_codecs.push_back(to_native_rtp_codec_capability(codec));
+
+  // The caller lists only the codec it wants to send. Offer the sender's other
+  // video codecs after it, as the browser SDKs do: the LiveKit SFU takes its
+  // codec list for the whole connection from the first video m-section it
+  // sees, and answers every later one from that list. With one codec per
+  // offer, a second track with a different codec was answered with the first
+  // track's codec and sent with it. The preferred codec stays first, so it is
+  // still the one negotiated.
+  std::vector<webrtc::RtpCodecCapability> extra;
+  if (pc_factory_ && !std_codecs.empty() &&
+      transceiver_->media_type() == webrtc::MediaType::VIDEO) {
+    auto same = [](const webrtc::RtpCodecCapability& a,
+                   const webrtc::RtpCodecCapability& b) {
+      return a.kind == b.kind && a.clock_rate == b.clock_rate &&
+             absl::EqualsIgnoreCase(a.name, b.name) &&
+             a.parameters == b.parameters;
+    };
+    for (const auto& codec :
+         pc_factory_->GetRtpSenderCapabilities(webrtc::MediaType::VIDEO)
+             .codecs) {
+      if (std::none_of(std_codecs.begin(), std_codecs.end(),
+                       [&](const auto& c) { return same(c, codec); }))
+        extra.push_back(codec);
+    }
+  }
+
+  if (!extra.empty()) {
+    auto all = std_codecs;
+    all.insert(all.end(), extra.begin(), extra.end());
+    if (transceiver_->SetCodecPreferences(all).ok())
+      return;
+    // The factory listed a codec this connection does not have (the host
+    // codec registry changed between the two). Keep the ones it accepts.
+    for (const auto& codec : extra) {
+      std_codecs.push_back(codec);
+      if (!transceiver_->SetCodecPreferences(std_codecs).ok())
+        std_codecs.pop_back();
+    }
+  }
 
   auto error = transceiver_->SetCodecPreferences(std_codecs);
   if (!error.ok())

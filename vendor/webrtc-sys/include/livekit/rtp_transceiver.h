@@ -1,5 +1,6 @@
 /*
  * Copyright 2025 LiveKit, Inc.
+ * Modified by Lifelike & Believable, 2026: see vendor/README.md.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -44,7 +45,9 @@ class RtpTransceiver {
   RtpTransceiver(
       std::shared_ptr<RtcRuntime> rtc_runtime,
       webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> transceiver,
-      webrtc::scoped_refptr<webrtc::PeerConnectionInterface> peer_connection);
+      webrtc::scoped_refptr<webrtc::PeerConnectionInterface> peer_connection,
+      webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> pc_factory =
+          nullptr);
 
   MediaType media_type() const;
 
@@ -84,6 +87,8 @@ class RtpTransceiver {
   std::shared_ptr<RtcRuntime> rtc_runtime_;
   webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> transceiver_;
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> peer_connection_;
+  // Null for transceivers not created through a PeerConnection wrapper.
+  webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> pc_factory_;
 };
 
 static std::shared_ptr<RtpTransceiver> _shared_rtp_transceiver() {
