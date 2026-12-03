@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - 'livekit_ffi/**'
+      - 'vendor/**'
       - 'tools/**'
       - 'NOTICE.md'
       - 'PATENTS_*.txt'
@@ -13,6 +14,7 @@ on:
   pull_request:
     paths:
       - 'livekit_ffi/**'
+      - 'vendor/**'
       - 'tools/**'
       - 'NOTICE.md'
       - 'PATENTS_*.txt'
@@ -113,6 +115,41 @@ jobs:
           cd livekit_ffi
           cargo build --release --features with_livekit
 
+      # Unit tests always run. The end-to-end tests connect to a LiveKit server
+      # and run only when the repository secrets LIVEKIT_URL, LIVEKIT_API_KEY and
+      # LIVEKIT_API_SECRET are set (they are absent on pull requests from
+      # forks); without them each prints a "skipped" line and passes. The
+      # secrets are given to these steps only.
+      - name: Test (unit, and end to end when a LiveKit server is configured)
+        shell: pwsh
+        env:
+          LK_TEST_SERVER_URL: ${{ secrets.LIVEKIT_URL }}
+          LK_TEST_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
+          LK_TEST_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:LK_TEST_SERVER_URL -and $env:LK_TEST_API_KEY -and $env:LK_TEST_API_SECRET) {
+            "End-to-end tests: run against the configured LiveKit server." >> $env:GITHUB_STEP_SUMMARY
+          } else {
+            "End-to-end tests: skipped, LIVEKIT_URL / LIVEKIT_API_KEY / LIVEKIT_API_SECRET secrets are not set." >> $env:GITHUB_STEP_SUMMARY
+          }
+          cd livekit_ffi
+          cargo test --locked --features with_livekit -- --skip e2e_host_codecs --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "tests failed" }
+
+      # In its own process: it registers host codecs, and the WebRTC factory
+      # keeps the codec list it had when the process first connected.
+      - name: Test (host codecs end to end)
+        shell: pwsh
+        env:
+          LK_TEST_SERVER_URL: ${{ secrets.LIVEKIT_URL }}
+          LK_TEST_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
+          LK_TEST_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cd livekit_ffi
+          cargo test --locked --features with_livekit e2e_host_codecs -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "tests failed" }
       # Hard gate: ffmpeg (LGPL) and OpenH264 must not re-enter the shipped DLL.
       # Now that libwebrtc.lock.json pins an H.264-free libwebrtc this must stay
       # at zero. It is the regression guard for a LiveKit SDK bump silently

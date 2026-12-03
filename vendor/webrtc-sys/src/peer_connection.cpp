@@ -1,5 +1,6 @@
 /*
  * Copyright 2025 LiveKit, Inc.
+ * Modified by Lifelike & Believable, 2026: see vendor/README.md.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -223,7 +224,7 @@ std::shared_ptr<RtpTransceiver> PeerConnection::add_transceiver(
     throw std::runtime_error(serialize_error(to_error(result.error())));
 
   return std::make_shared<RtpTransceiver>(rtc_runtime_, result.value(),
-                                          peer_connection_);
+                                          peer_connection_, pc_factory_);
 }
 
 std::shared_ptr<RtpTransceiver> PeerConnection::add_transceiver_for_media(
@@ -237,7 +238,7 @@ std::shared_ptr<RtpTransceiver> PeerConnection::add_transceiver_for_media(
     throw std::runtime_error(serialize_error(to_error(result.error())));
 
   return std::make_shared<RtpTransceiver>(rtc_runtime_, result.value(),
-                                          peer_connection_);
+                                          peer_connection_, pc_factory_);
 }
 
 rust::Vec<RtpSenderPtr> PeerConnection::get_senders() const {
@@ -262,7 +263,7 @@ rust::Vec<RtpTransceiverPtr> PeerConnection::get_transceivers() const {
   rust::Vec<RtpTransceiverPtr> vec;
   for (auto transceiver : peer_connection_->GetTransceivers())
     vec.push_back(RtpTransceiverPtr{std::make_shared<RtpTransceiver>(
-        rtc_runtime_, transceiver, peer_connection_)});
+        rtc_runtime_, transceiver, peer_connection_, pc_factory_)});
 
   return vec;
 }

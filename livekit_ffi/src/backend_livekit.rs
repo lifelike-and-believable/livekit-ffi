@@ -2643,6 +2643,77 @@ mod tests {
         }
     }
 
+    /// Tracks published one after another on one connection each use the codec they asked
+    /// for. The SFU answers later video m-sections from the codec list of the first one, so
+    /// every offer has to list all codecs with the requested one first (built-in encoders).
+    /// Needs LK_TEST_SERVER_URL, LK_TEST_API_KEY and LK_TEST_API_SECRET.
+    #[test]
+    fn e2e_second_track_uses_its_own_codec() {
+        let _lock = HOST_CODEC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_all_host_codecs();
+        let Some((url, key, secret)) = server() else {
+            eprintln!("e2e_second_track_uses_its_own_codec skipped: set LK_TEST_SERVER_URL, LK_TEST_API_KEY, LK_TEST_API_SECRET");
+            return;
+        };
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let room = format!("ffi-codecs-{}-{}", std::process::id(), nanos);
+        let url_c = CString::new(url).unwrap();
+        let received = Box::new(Received {
+            frames: AtomicU32::new(0),
+            width: AtomicU32::new(0),
+            height: AtomicU32::new(0),
+            center_y: AtomicU32::new(0),
+            names_ok: AtomicU32::new(0),
+            reconnected: AtomicU32::new(0),
+        });
+        let sub = lk_client_create();
+        let publ = lk_client_create();
+        unsafe {
+            assert_eq!(code(lk_client_set_video_callback(sub, Some(on_video), &*received as *const Received as *mut c_void)), 0);
+            let t = token(&key, &secret, &room, "video-sub");
+            assert_eq!(code(lk_connect_with_role(sub, url_c.as_ptr(), t.as_ptr(), LkRole::Subscriber)), 0);
+            let t = token(&key, &secret, &room, "video-pub");
+            assert_eq!(code(lk_connect_with_role(publ, url_c.as_ptr(), t.as_ptr(), LkRole::Publisher)), 0);
+
+            let (w, h) = (320u32, 240u32);
+            let red = solid_bgra(w, h, [0, 0, 255, 255]);
+            let name = CString::new("e2e-video").unwrap();
+            for codec in [LK_VIDEO_CODEC_VP8, LK_VIDEO_CODEC_AV1, LK_VIDEO_CODEC_VP9, LK_VIDEO_CODEC_VP8] {
+                let cfg = LkVideoTrackConfig {
+                    struct_size: std::mem::size_of::<LkVideoTrackConfig>() as u32,
+                    track_name: name.as_ptr(),
+                    width: w,
+                    height: h,
+                    max_fps: 30.0,
+                    max_bitrate_bps: 0,
+                    codec,
+                    simulcast: 0,
+                    source: LK_VIDEO_SOURCE_CAMERA,
+                };
+                let mut track: *mut LkVideoTrackHandle = ptr::null_mut();
+                assert_eq!(code(lk_video_track_create(publ, &cfg, &mut track)), 0);
+                let got = pump(track, &red, w, h, &received, 30, 15);
+                assert!(got >= 30, "codec {codec}: only {got} frames arrived");
+                let mut stats = LkVideoStats { struct_size: std::mem::size_of::<LkVideoStats>() as u32, ..Default::default() };
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    assert_eq!(code(lk_get_video_stats(track, &mut stats)), 0);
+                    if stats.encoder_stats_valid == 1 || Instant::now() > deadline {
+                        break;
+                    }
+                    pump(track, &red, w, h, &received, 1, 1);
+                }
+                assert_eq!(stats.encoder_stats_valid, 1, "codec {codec}: no encoder stats");
+                assert_eq!(stats.codec, codec, "track asked for codec {codec} but is sent as codec {}", stats.codec);
+                assert_eq!(code(lk_video_track_destroy(track)), 0);
+            }
+            assert_eq!(code(lk_disconnect(publ)), 0);
+            assert_eq!(code(lk_disconnect(sub)), 0);
+        }
+        lk_client_destroy(publ);
+        lk_client_destroy(sub);
+        drop(received);
+    }
     // ---- Host codecs (Path B) ----
 
     fn reset_all_host_codecs() {
@@ -3133,6 +3204,9 @@ mod tests {
     /// One failed decode makes the subscriber ask for a keyframe (PLI through the SFU),
     /// which must reach the host encoder as keyframe_requested.
     /// Needs LK_TEST_SERVER_URL, LK_TEST_API_KEY and LK_TEST_API_SECRET.
+    /// Run it in its own process (`cargo test e2e_host_codecs`): the WebRTC factory keeps the
+    /// codec list it had when the process first connected, so after another end-to-end test
+    /// it does not offer the host H.264 codec.
     #[test]
     fn e2e_host_codecs() {
         let _lock = HOST_CODEC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
