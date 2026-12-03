@@ -130,6 +130,18 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if ($env:LK_TEST_SERVER_URL -and $env:LK_TEST_API_KEY -and $env:LK_TEST_API_SECRET) {
             "End-to-end tests: run against the configured LiveKit server." >> $env:GITHUB_STEP_SUMMARY
+            # A mistyped secret otherwise shows up as an obscure connect error.
+            # Lengths only: the values themselves are never printed.
+            Write-Host "LIVEKIT_URL length $($env:LK_TEST_SERVER_URL.Length), LIVEKIT_API_KEY length $($env:LK_TEST_API_KEY.Length), LIVEKIT_API_SECRET length $($env:LK_TEST_API_SECRET.Length)"
+            if ($env:LK_TEST_SERVER_URL -notmatch '^(wss?|https?)://[^\s/]+') {
+              throw "The LIVEKIT_URL secret is not a ws://, wss://, http:// or https:// URL. Set it to the project URL, for example wss://<project>.livekit.cloud."
+            }
+            foreach ($n in 'LK_TEST_SERVER_URL', 'LK_TEST_API_KEY', 'LK_TEST_API_SECRET') {
+              $v = [Environment]::GetEnvironmentVariable($n)
+              if ($v -ne $v.Trim() -or $v -match '[\s"''()\[\]$]') {
+                throw "The secret behind $n contains spaces, quotes, brackets or a dollar sign. It was probably pasted as a command, not as the value."
+              }
+            }
           } else {
             "End-to-end tests: skipped, LIVEKIT_URL / LIVEKIT_API_KEY / LIVEKIT_API_SECRET secrets are not set." >> $env:GITHUB_STEP_SUMMARY
           }
