@@ -2989,6 +2989,62 @@ mod tests {
         assert!(wait_for(5, || Arc::strong_count(&state) == 2, || {}), "{} references to the client state remain", Arc::strong_count(&state));
     }
 
+    /// The SDK reads a connection's descriptions from its own tasks, on every reconnect among
+    /// other times, while WebRTC's signaling thread replaces them. Two connections renegotiate
+    /// here while other threads read; reading a freed description crashes the process.
+    #[test]
+    fn descriptions_can_be_read_while_renegotiating() {
+        use livekit::webrtc::data_channel::DataChannelInit;
+        use livekit::webrtc::peer_connection::{AnswerOptions, OfferOptions};
+        use livekit::webrtc::peer_connection_factory::{PeerConnectionFactory, RtcConfiguration};
+
+        let factory = PeerConnectionFactory::default();
+        let config = RtcConfiguration {
+            ice_servers: vec![],
+            continual_gathering_policy: livekit::webrtc::peer_connection_factory::ContinualGatheringPolicy::GatherOnce,
+            ice_transport_type: livekit::webrtc::peer_connection_factory::IceTransportsType::All,
+        };
+        let a = factory.create_peer_connection(config.clone()).unwrap();
+        let b = factory.create_peer_connection(config).unwrap();
+        let _dc = a.create_data_channel("dc", DataChannelInit::default()).unwrap();
+
+        let done = Arc::new(AtomicU32::new(0));
+        let readers: Vec<_> = [a.clone(), b.clone()]
+            .into_iter()
+            .map(|pc| {
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    let mut read = 0u32;
+                    while done.load(Ordering::Relaxed) == 0 {
+                        for d in [pc.current_local_description(), pc.current_remote_description()].into_iter().flatten() {
+                            assert!(d.to_string().starts_with("v=0"));
+                            read += 1;
+                        }
+                    }
+                    read
+                })
+            })
+            .collect();
+
+        runtime().block_on(async {
+            let begin = Instant::now();
+            while begin.elapsed() < Duration::from_secs(2) {
+                let offer = a.create_offer(OfferOptions::default()).await.unwrap();
+                a.set_local_description(offer.clone()).await.unwrap();
+                b.set_remote_description(offer).await.unwrap();
+                let answer = b.create_answer(AnswerOptions::default()).await.unwrap();
+                b.set_local_description(answer.clone()).await.unwrap();
+                a.set_remote_description(answer).await.unwrap();
+            }
+        });
+        done.store(1, Ordering::Relaxed);
+        for r in readers {
+            assert!(r.join().unwrap() > 0);
+        }
+        a.close();
+        b.close();
+    }
+
     // ---- Host codecs (Path B) ----
 
     fn reset_all_host_codecs() {
