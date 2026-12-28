@@ -476,7 +476,7 @@ lk_set_audio_publish_options(
     client,
     32000,  // Bitrate (bps): 24000-48000 typical
     1,      // Enable DTX (Discontinuous Transmission)
-    0       // Mono (0) or stereo (1)
+    0       // Stereo: no effect, audio is encoded as mono
 );
 ```
 

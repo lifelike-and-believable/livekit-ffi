@@ -38,7 +38,7 @@ lk_client_destroy(client);
 
 ### Configure Audio Publishing
 
-Control encoder bitrate, DTX (Discontinuous Transmission), and stereo/mono mode:
+Control encoder bitrate and DTX (Discontinuous Transmission). The `stereo` argument has no effect: the SDK does not negotiate stereo Opus, so audio is encoded as mono.
 
 ```c
 LkClientHandle* client = lk_client_create();
@@ -47,7 +47,7 @@ LkClientHandle* client = lk_client_create();
 lk_set_audio_publish_options(client, 
     32000,  // bitrate in bps (24000-48000 typical)
     1,      // enable DTX (0=off, 1=on)
-    0       // mono (0=mono, 1=stereo)
+    0       // stereo: no effect
 );
 
 // Now connect and publish audio as usual

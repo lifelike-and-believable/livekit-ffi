@@ -304,11 +304,14 @@ int32_t lk_client_is_ready(LkClientHandle*);
 
 /**
  * Configure audio publish options.
- * - bitrate_bps: target bitrate in bits per second (e.g., 24000-48000)
+ * - bitrate_bps: maximum Opus bitrate in bits per second (e.g., 24000-48000); 0 or less
+ *   uses the SDK default
  * - enable_dtx: 1 to enable Discontinuous Transmission, 0 to disable
- * - stereo: 1 for stereo, 0 for mono (default mono)
+ * - stereo: has no effect. The SDK does not negotiate stereo Opus, so a track published
+ *   with two channels is mixed to mono by the encoder.
  *
- * Call before first audio publish or disconnect/reconnect to apply changes.
+ * Applies to audio tracks created after the call; without it a track uses the SDK defaults
+ * (48 kbps, DTX on).
  */
 LkResult lk_set_audio_publish_options(LkClientHandle*, int32_t bitrate_bps, int32_t enable_dtx, int32_t stereo);
 
@@ -356,6 +359,10 @@ typedef struct {
 /**
  * Create a dedicated audio track for publishing.
  * Returns the track handle via out param on success.
+ *
+ * Waits until the server has accepted the track (at most about 10 seconds), so call it from a
+ * thread that may block. Other calls on the client keep working meanwhile. From an FFI callback
+ * it returns 403.
  */
 LkResult lk_audio_track_create(
   LkClientHandle*,
@@ -363,7 +370,8 @@ LkResult lk_audio_track_create(
   LkAudioTrackHandle** out_track);
 
 /**
- * Destroy a dedicated audio track handle and stop publishing it.
+ * Destroy a dedicated audio track handle and stop publishing it: the track is unpublished, so
+ * subscribers see it end. Called from an FFI callback, the unpublish finishes after it returns.
  *
  * Safe to call with NULL (no-op).
  */
