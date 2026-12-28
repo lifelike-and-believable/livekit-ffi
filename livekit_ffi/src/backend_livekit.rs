@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use once_cell::sync::OnceCell;
-use rtrb::{Producer, RingBuffer};
+use rtrb::{Consumer, Producer, RingBuffer};
 use tokio::{
     runtime::Runtime,
     task::JoinHandle,
@@ -31,7 +31,7 @@ use livekit::StreamReader;
 use livekit::webrtc::audio_source::{native::NativeAudioSource, AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::prelude::AudioFrame;
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
-use livekit::options::{compute_appropriate_encoding, VideoCodec, VideoEncoding};
+use livekit::options::{compute_appropriate_encoding, AudioEncoding, VideoCodec, VideoEncoding};
 use livekit::webrtc::native::host_video_codec as hvc;
 use livekit::webrtc::native::yuv_helper;
 use livekit::webrtc::stats::{QualityLimitationReason, RtcStats};
@@ -196,6 +196,32 @@ impl AudioRing {
         let used_samples = total_samples.saturating_sub(free_slots);
         used_samples / channels as usize
     }
+
+    /// Queues whole frames only: half a frame would shift every later sample by one channel.
+    fn push_frames(&mut self, data: &[i16], channels: u32) {
+        let n = whole_frames(self.prod.slots().min(data.len()), channels);
+        if n < data.len() {
+            self.overruns.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Ok(chunk) = self.prod.write_chunk_uninit(n) {
+            chunk.fill_from_iter(data[..n].iter().copied());
+        }
+    }
+}
+
+/// `samples` rounded down to whole interleaved frames.
+fn whole_frames(samples: usize, channels: u32) -> usize {
+    samples - samples % channels.max(1) as usize
+}
+
+/// Moves whole frames from the ring into `out`; returns the samples written.
+fn pop_frames(cons: &mut Consumer<i16>, out: &mut [i16], channels: u32) -> usize {
+    let n = whole_frames(cons.slots().min(out.len()), channels);
+    let Ok(chunk) = cons.read_chunk(n) else { return 0; };
+    for (dst, src) in out.iter_mut().zip(chunk) {
+        *dst = src;
+    }
+    n
 }
 
 #[allow(dead_code)]
@@ -224,20 +250,7 @@ impl AudioPipeline {
                 self.channels
             );
         }
-        let mut pushed = 0usize;
-        let mut dropped = false;
-        while pushed < data.len() {
-            match self.ring.prod.push(data[pushed]) {
-                Ok(_) => pushed += 1,
-                Err(_) => {
-                    dropped = true;
-                    break;
-                }
-            }
-        }
-        if dropped {
-            self.ring.overruns.fetch_add(1, Ordering::Relaxed);
-        }
+        self.ring.push_frames(data, self.channels);
         Ok(())
     }
 }
@@ -246,21 +259,10 @@ struct UserPtr(*mut c_void);
 unsafe impl Send for UserPtr {}
 unsafe impl Sync for UserPtr {}
 
-#[allow(dead_code)]
 #[derive(Clone)]
 struct AudioPublishOptions {
     bitrate_bps: i32,
     enable_dtx: bool,
-    stereo: bool,
-}
-impl Default for AudioPublishOptions {
-    fn default() -> Self {
-        Self {
-            bitrate_bps: 32_000,
-            enable_dtx: false,
-            stereo: false,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -363,6 +365,8 @@ struct ClientState {
     room: Option<Room>,
     audio_tracks: HashMap<u64, AudioPipeline>,
     default_audio_track_id: Option<u64>,
+    /// Held while the default audio track is created, so two first publishes make one track.
+    default_audio_create: Arc<Mutex<()>>,
     next_audio_track_id: u64,
     video_tracks: HashMap<u64, VideoPipeline>,
     next_video_track_id: u64,
@@ -381,7 +385,8 @@ struct ClientState {
     
     // Configuration
     role: LkRole,
-    audio_publish_opts: AudioPublishOptions,
+    /// None until lk_set_audio_publish_options: the SDK defaults (48 kbps, DTX on).
+    audio_publish_opts: Option<AudioPublishOptions>,
     audio_output_format: AudioOutputFormat,
     data_labels: DataLabels,
     log_level: LkLogLevel,
@@ -428,7 +433,8 @@ pub extern "C" fn lk_client_create() -> *mut LkClientHandle {
         video_cb: None,
         gate: Arc::new(CallbackGate::new()),
         role: LkRole::Both,
-        audio_publish_opts: AudioPublishOptions::default(),
+        audio_publish_opts: None,
+        default_audio_create: Arc::new(Mutex::new(())),
         audio_output_format: AudioOutputFormat::default(),
         data_labels: DataLabels::default(),
         log_level: LkLogLevel::Error,
@@ -629,11 +635,11 @@ pub extern "C" fn lk_set_audio_publish_options(
     if client.is_null() { return err(1, "client null"); }
     let c = unsafe { &*(client as *const Client) };
     let mut g = c.0.lock().unwrap();
-    g.audio_publish_opts = AudioPublishOptions {
-        bitrate_bps,
-        enable_dtx: enable_dtx != 0,
-        stereo: stereo != 0,
-    };
+    g.audio_publish_opts = Some(AudioPublishOptions { bitrate_bps, enable_dtx: enable_dtx != 0 });
+    if stereo != 0 {
+        // The SDK does not ask the server for stereo Opus (AddTrackRequest.stereo stays unset).
+        lk_log!(g, LkLogLevel::Warn, "Stereo audio is not supported by the LiveKit SDK in this build; the track is encoded as mono");
+    }
     lk_log!(g, LkLogLevel::Debug, "Audio publish options set: bitrate={}bps, dtx={}, stereo={}", bitrate_bps, enable_dtx != 0, stereo != 0);
     ok()
 }
@@ -825,7 +831,7 @@ fn present_participants(room: &Room) -> Vec<(String, String)> {
         .collect()
 }
 
-fn spawn_audio_forwarder(ctx: EventCtx, audio: RemoteAudioTrack, participant_identity: String, track_name: String) {
+fn spawn_audio_forwarder(ctx: EventCtx, audio: RemoteAudioTrack, participant_identity: String, track_name: String) -> JoinHandle<()> {
     let (sample_rate, channels) = match ctx.client.lock() {
         Ok(g) => (g.audio_output_format.sample_rate, g.audio_output_format.channels),
         Err(_) => (48_000, 1),
@@ -853,7 +859,7 @@ fn spawn_audio_forwarder(ctx: EventCtx, audio: RemoteAudioTrack, participant_ide
                 logged_first = true;
             }
         }
-    });
+    })
 }
 
 /// Runs `f` on the frame as I420, converting other formats first. None for formats with
@@ -944,9 +950,9 @@ fn spawn_event_loop(
         // participant who shows up both in the connect-time snapshot and as a queued
         // ParticipantConnected is announced once.
         let mut present: HashSet<String> = HashSet::new();
-        // Remote video forwarders by track sid. NativeVideoStream never ends on its own,
-        // so they are stopped on unsubscribe and when this loop ends.
-        let mut video_tasks: HashMap<String, JoinHandle<()>> = HashMap::new();
+        // Remote track forwarders by track sid. The SDK's native streams never end on their
+        // own, so they are stopped on unsubscribe and when this loop ends.
+        let mut track_tasks: HashMap<String, JoinHandle<()>> = HashMap::new();
         for (identity, name) in initial_participants {
             if present.insert(identity.clone()) {
                 lk_log_arc!(ctx.client, LkLogLevel::Info, "Participant present at connect: '{}'", identity);
@@ -1008,22 +1014,23 @@ fn spawn_event_loop(
                     ctx.emit_connection(to_lk_state(state), 0, None);
                 }
                 RoomEvent::TrackSubscribed { track, publication, participant } => {
-                    match track {
+                    let (identity, name) = (participant.identity().to_string(), publication.name().to_string());
+                    let task = match track {
                         RemoteTrack::Audio(audio) => {
-                            lk_log_arc!(ctx.client, LkLogLevel::Info, "TrackSubscribed audio: name='{}', sid='{}', participant='{}'", publication.name(), publication.sid(), participant.identity());
-                            spawn_audio_forwarder(ctx.clone(), audio, participant.identity().to_string(), publication.name().to_string());
+                            lk_log_arc!(ctx.client, LkLogLevel::Info, "TrackSubscribed audio: name='{}', sid='{}', participant='{}'", name, publication.sid(), identity);
+                            spawn_audio_forwarder(ctx.clone(), audio, identity, name)
                         }
                         RemoteTrack::Video(video) => {
-                            lk_log_arc!(ctx.client, LkLogLevel::Info, "TrackSubscribed video: name='{}', sid='{}', participant='{}'", publication.name(), publication.sid(), participant.identity());
-                            let task = spawn_video_forwarder(ctx.clone(), video, participant.identity().to_string(), publication.name().to_string());
-                            if let Some(old) = video_tasks.insert(publication.sid().to_string(), task) {
-                                old.abort();
-                            }
+                            lk_log_arc!(ctx.client, LkLogLevel::Info, "TrackSubscribed video: name='{}', sid='{}', participant='{}'", name, publication.sid(), identity);
+                            spawn_video_forwarder(ctx.clone(), video, identity, name)
                         }
+                    };
+                    if let Some(old) = track_tasks.insert(publication.sid().to_string(), task) {
+                        old.abort();
                     }
                 }
-                RoomEvent::TrackUnsubscribed { track: RemoteTrack::Video(_), publication, .. } => {
-                    if let Some(task) = video_tasks.remove(&publication.sid().to_string()) {
+                RoomEvent::TrackUnsubscribed { publication, .. } => {
+                    if let Some(task) = track_tasks.remove(&publication.sid().to_string()) {
                         task.abort();
                     }
                 }
@@ -1032,7 +1039,7 @@ fn spawn_event_loop(
                 }
             }
         }
-        for (_, task) in video_tasks {
+        for (_, task) in track_tasks {
             task.abort();
         }
     });
@@ -1254,90 +1261,103 @@ fn next_audio_track_id(g: &mut ClientState) -> u64 {
     id
 }
 
-fn register_audio_pipeline(
-    g: &mut ClientState,
-    label: &str,
-    sample_rate: u32,
-    channels: u32,
-    buffer_ms: u32,
-) -> Result<u64> {
-    let id = next_audio_track_id(g);
-    let pipeline = create_audio_pipeline(g, label, sample_rate, channels, buffer_ms)?;
+fn audio_publish_options(opts: Option<&AudioPublishOptions>) -> TrackPublishOptions {
+    let Some(opts) = opts else { return TrackPublishOptions::default(); };
+    TrackPublishOptions {
+        audio_encoding: (opts.bitrate_bps > 0).then_some(AudioEncoding { max_bitrate: opts.bitrate_bps as u64 }),
+        dtx: opts.enable_dtx,
+        ..Default::default()
+    }
+}
+
+/// How much audio NativeAudioSource queues before capture_frame waits. It has to be a
+/// multiple of 10 (the constructor asserts it).
+const AUDIO_SOURCE_QUEUE_MS: u32 = 100;
+
+/// Publishes an audio track and registers its pipeline. Waits for the server without the
+/// client lock held, so data, video and other tracks keep flowing meanwhile. Must not run
+/// on a runtime thread.
+fn publish_audio_track(client: &Arc<Mutex<ClientState>>, label: &str, sample_rate: u32, channels: u32, buffer_ms: u32) -> Result<u64> {
+    let (participant, rt, generation, opts) = {
+        let g = client.lock().unwrap();
+        let room = g.room.as_ref().ok_or_else(|| anyhow::anyhow!("not connected"))?;
+        let state = room.connection_state();
+        if state != livekit::ConnectionState::Connected {
+            anyhow::bail!("not connected: connection is {:?}", state);
+        }
+        (room.local_participant(), g.rt.clone(), g.gate.current(), audio_publish_options(g.audio_publish_opts.as_ref()))
+    };
+
+    let (pipeline, track) = create_audio_pipeline(&rt, label, sample_rate, channels, buffer_ms)?;
+    if let Err(e) = rt.block_on(participant.publish_track(LocalTrack::Audio(track), opts)) {
+        lk_log_arc!(client, LkLogLevel::Error, "Failed to publish audio track '{}': {}", label, e);
+        return Err(e.into());
+    }
+
+    let mut g = client.lock().unwrap();
+    if g.gate.current() != generation {
+        // lk_disconnect ran while publishing; that room is closed.
+        anyhow::bail!("disconnected while publishing the audio track");
+    }
+    let id = next_audio_track_id(&mut g);
     g.audio_tracks.insert(id, pipeline);
+    lk_log!(g, LkLogLevel::Info, "Published audio track '{}' (sr={} ch={} buffer={}ms)", label, sample_rate, channels, buffer_ms);
     Ok(id)
 }
 
-fn ensure_default_audio_track(g: &mut ClientState, sample_rate: u32, channels: u32) -> Result<u64> {
-    if let Some(id) = g.default_audio_track_id {
-        if let Some(pipeline) = g.audio_tracks.get(&id) {
-            if pipeline.sample_rate != sample_rate || pipeline.channels != channels {
-                anyhow::bail!(
-                    "default audio track already configured for {} Hz ({} ch), requested {} Hz ({} ch)",
-                    pipeline.sample_rate,
-                    pipeline.channels,
-                    sample_rate,
-                    channels
-                );
-            }
+fn default_audio_track(g: &mut ClientState, sample_rate: u32, channels: u32) -> Result<Option<u64>> {
+    let Some(id) = g.default_audio_track_id else { return Ok(None); };
+    let Some(pipeline) = g.audio_tracks.get(&id) else {
+        g.default_audio_track_id = None;
+        return Ok(None);
+    };
+    if pipeline.sample_rate != sample_rate || pipeline.channels != channels {
+        anyhow::bail!(
+            "default audio track already configured for {} Hz ({} ch), requested {} Hz ({} ch)",
+            pipeline.sample_rate,
+            pipeline.channels,
+            sample_rate,
+            channels
+        );
+    }
+    Ok(Some(id))
+}
+
+fn ensure_default_audio_track(client: &Arc<Mutex<ClientState>>, sample_rate: u32, channels: u32) -> Result<u64> {
+    let create_lock = {
+        let mut g = client.lock().unwrap();
+        if let Some(id) = default_audio_track(&mut g, sample_rate, channels)? {
             return Ok(id);
         }
-        g.default_audio_track_id = None;
+        g.default_audio_create.clone()
+    };
+    let _creating = create_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(id) = default_audio_track(&mut client.lock().unwrap(), sample_rate, channels)? {
+        return Ok(id);
     }
-    let id = register_audio_pipeline(g, "ue-audio", sample_rate, channels, 1_000)?;
-    g.default_audio_track_id = Some(id);
+    if tokio::runtime::Handle::try_current().is_ok() {
+        anyhow::bail!("the first publish cannot be made from an FFI callback");
+    }
+    let id = publish_audio_track(client, "ue-audio", sample_rate, channels, 1_000)?;
+    client.lock().unwrap().default_audio_track_id = Some(id);
     Ok(id)
 }
 
+/// The track to publish and the pipeline that feeds it. Dropping the pipeline stops its worker.
 fn create_audio_pipeline(
-    g: &mut ClientState,
+    rt: &Runtime,
     label: &str,
     sample_rate: u32,
     channels: u32,
     buffer_ms: u32,
-) -> Result<AudioPipeline> {
+) -> Result<(AudioPipeline, LocalAudioTrack)> {
     if sample_rate == 0 || channels == 0 {
         anyhow::bail!("invalid audio parameters");
     }
     let buffer_ms = buffer_ms.clamp(100, 5_000);
     let samples_per_10ms = (sample_rate / 100).max(1);
-    let src = NativeAudioSource::new(
-        AudioSourceOptions::default(),
-        sample_rate,
-        channels,
-        samples_per_10ms,
-    );
+    let src = NativeAudioSource::new(AudioSourceOptions::default(), sample_rate, channels, AUDIO_SOURCE_QUEUE_MS);
     let local = LocalAudioTrack::create_audio_track(label, RtcAudioSource::Native(src.clone()));
-    let room = g
-        .room
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("not connected"))?;
-    let rt = g.rt.clone();
-    let publish_res = rt.block_on(async {
-        room.local_participant()
-            .publish_track(LocalTrack::Audio(local.clone()), TrackPublishOptions::default())
-            .await
-    });
-    match publish_res {
-        Ok(_) => lk_log!(
-            g,
-            LkLogLevel::Info,
-            "Published audio track '{}' (sr={} ch={} buffer={}ms)",
-            label,
-            sample_rate,
-            channels,
-            buffer_ms
-        ),
-        Err(e) => {
-            lk_log!(
-                g,
-                LkLogLevel::Error,
-                "Failed to publish audio track '{}': {}",
-                label,
-                e
-            );
-            return Err(e.into());
-        }
-    }
 
     let safe_channels = channels.max(1);
     let safe_channels_for_worker = safe_channels;
@@ -1350,24 +1370,14 @@ fn create_audio_pipeline(
     let overruns = Arc::new(AtomicI32::new(0));
     let underruns_clone = underruns.clone();
     let src_clone = src.clone();
-    let consumer_rt = g.rt.clone();
 
-    let worker = consumer_rt.spawn(async move {
+    let worker = rt.spawn(async move {
         let mut tick = interval(Duration::from_millis(10));
         let mut buf: Vec<i16> = vec![0; frame_samples];
         loop {
             tick.tick().await;
 
-            let mut got = 0usize;
-            while got < buf.len() {
-                match cons.pop() {
-                    Ok(s) => {
-                        buf[got] = s;
-                        got += 1;
-                    }
-                    Err(_) => break,
-                }
-            }
+            let got = pop_frames(&mut cons, &mut buf, channels);
             if got < buf.len() {
                 underruns_clone.fetch_add(1, Ordering::Relaxed);
                 for x in &mut buf[got..] {
@@ -1393,15 +1403,16 @@ fn create_audio_pipeline(
         overruns,
     };
 
-    Ok(AudioPipeline {
+    let pipeline = AudioPipeline {
         label: label.to_string(),
         sample_rate,
         channels,
         ring,
-        local_track: local,
+        local_track: local.clone(),
         src,
         worker,
-    })
+    };
+    Ok((pipeline, local))
 }
 
 #[no_mangle]
@@ -1423,22 +1434,22 @@ pub extern "C" fn lk_publish_audio_pcm_i16(
     }
 
     let c = unsafe { &*(client as *const Client) };
-    let mut g = c.0.lock().unwrap();
-    if g.room.is_none() {
+    if c.0.lock().unwrap().room.is_none() {
         return err(6, "not connected");
     }
 
     let channels = channels as u32;
     let sample_rate = sample_rate as u32;
 
-    let track_id = match ensure_default_audio_track(&mut g, sample_rate, channels) {
+    let track_id = match ensure_default_audio_track(&c.0, sample_rate, channels) {
         Ok(id) => id,
         Err(e) => {
             let msg = format!("audio pipeline init failed: {}", e);
-            lk_log!(g, LkLogLevel::Error, "{}", msg);
+            lk_log_arc!(c.0, LkLogLevel::Error, "{}", msg);
             return err(7, &msg);
         }
     };
+    let mut g = c.0.lock().unwrap();
 
     let total = frames_per_channel * channels as usize;
     let slice = unsafe { std::slice::from_raw_parts(pcm, total) };
@@ -1492,10 +1503,13 @@ pub extern "C" fn lk_audio_track_create(
     };
     let buffer_ms = if cfg.buffer_ms <= 0 { 1_000 } else { cfg.buffer_ms };
 
+    // Publishing waits on the runtime, which a runtime thread cannot do.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return err(403, "lk_audio_track_create cannot be called from an FFI callback; call it from your own thread");
+    }
     let c = unsafe { &*(client as *const Client) };
-    let mut g = c.0.lock().unwrap();
-    let track_id = match register_audio_pipeline(
-        &mut g,
+    let track_id = match publish_audio_track(
+        &c.0,
         label,
         cfg.sample_rate as u32,
         cfg.channels as u32,
@@ -1529,10 +1543,24 @@ pub extern "C" fn lk_audio_track_destroy(track: *mut LkAudioTrackHandle) -> LkRe
         let track_id = handle.0.track_id;
         drop(handle);
 
-        let mut g = client.lock().unwrap();
-        let _ = g.audio_tracks.remove(&track_id);
-        if g.default_audio_track_id == Some(track_id) {
-            g.default_audio_track_id = None;
+        let (pipeline, participant, rt) = {
+            let mut g = client.lock().unwrap();
+            (g.audio_tracks.remove(&track_id), g.room.as_ref().map(|r| r.local_participant()), g.rt.clone())
+        };
+        if let (Some(p), Some(participant)) = (pipeline, participant) {
+            let unpublish = async move {
+                // Read the sid now: a full reconnect republishes the track under a new one.
+                let sid = p.local_track.sid();
+                if let Err(e) = participant.unpublish_track(&sid).await {
+                    lk_log_arc!(client, LkLogLevel::Warn, "Unpublishing audio track {} failed: {}", sid, e);
+                }
+            };
+            // In a callback block_on would panic, so there the unpublish finishes after the call.
+            if tokio::runtime::Handle::try_current().is_ok() {
+                rt.spawn(unpublish);
+            } else {
+                rt.block_on(unpublish);
+            }
         }
     }
     ok()
@@ -2721,6 +2749,302 @@ mod tests {
         lk_client_destroy(sub);
         drop(received);
     }
+    // ---- Audio ----
+
+    /// A full ring drops whole frames: half a stereo frame would swap left and right from then on.
+    #[test]
+    fn audio_ring_keeps_stereo_frames_whole() {
+        // Room for three and a half stereo frames, so a push has to stop inside a frame.
+        let (prod, mut cons) = RingBuffer::<i16>::new(7);
+        let overruns = Arc::new(AtomicI32::new(0));
+        let mut ring = AudioRing { prod, capacity_frames: 3, underruns: Arc::new(AtomicI32::new(0)), overruns: overruns.clone() };
+        ring.push_frames(&[1, -1, 2, -2, 3, -3, 4, -4], 2);
+        assert_eq!(overruns.load(Ordering::Relaxed), 1);
+
+        let mut out = [0i16; 4];
+        assert_eq!(pop_frames(&mut cons, &mut out, 2), 4);
+        assert_eq!(out, [1, -1, 2, -2]);
+        ring.push_frames(&[5, -5], 2);
+        assert_eq!(pop_frames(&mut cons, &mut out, 2), 4);
+        assert_eq!(out, [3, -3, 5, -5]);
+        assert_eq!(pop_frames(&mut cons, &mut out, 2), 0);
+    }
+
+    /// The worker can run while a frame is half written.
+    #[test]
+    fn audio_ring_pop_leaves_half_a_frame() {
+        let (mut prod, mut cons) = RingBuffer::<i16>::new(8);
+        for s in [1, -1, 2] {
+            prod.push(s).unwrap();
+        }
+        let mut out = [0i16; 4];
+        assert_eq!(pop_frames(&mut cons, &mut out, 2), 2);
+        assert_eq!(&out[..2], [1, -1]);
+        prod.push(-2).unwrap();
+        assert_eq!(pop_frames(&mut cons, &mut out, 2), 2);
+        assert_eq!(&out[..2], [2, -2]);
+    }
+
+    #[derive(Default)]
+    struct ReceivedAudio {
+        /// Callbacks that carried an audible signal.
+        loud: AtomicU32,
+        rate: AtomicU32,
+        channels: AtomicU32,
+    }
+
+    extern "C" fn on_audio(user: *mut c_void, pcm: *const i16, frames: usize, channels: c_int, rate: c_int, _participant: *const c_char, _track: *const c_char) {
+        let r = unsafe { &*(user as *const ReceivedAudio) };
+        let pcm = unsafe { std::slice::from_raw_parts(pcm, frames * channels as usize) };
+        r.rate.store(rate as u32, Ordering::Relaxed);
+        r.channels.store(channels as u32, Ordering::Relaxed);
+        if pcm.iter().any(|s| s.unsigned_abs() > 2_000) {
+            r.loud.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct AudioPair {
+        sub: *mut LkClientHandle,
+        publ: *mut LkClientHandle,
+        received: Box<ReceivedAudio>,
+    }
+
+    /// A publisher and a subscriber in a room of their own; None without a configured server.
+    fn audio_pair(test: &str) -> Option<AudioPair> {
+        let Some((url, key, secret)) = server() else {
+            eprintln!("{test} skipped: set LK_TEST_SERVER_URL, LK_TEST_API_KEY, LK_TEST_API_SECRET");
+            return None;
+        };
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let room = format!("ffi-audio-{}-{}", std::process::id(), nanos);
+        let url_c = CString::new(url).unwrap();
+        let received = Box::new(ReceivedAudio::default());
+        let (sub, publ) = (lk_client_create(), lk_client_create());
+        assert_eq!(code(lk_client_set_audio_callback_ex(sub, Some(on_audio), &*received as *const ReceivedAudio as *mut c_void)), 0);
+        let t = token(&key, &secret, &room, "audio-sub");
+        assert_eq!(code(lk_connect_with_role(sub, url_c.as_ptr(), t.as_ptr(), LkRole::Subscriber)), 0);
+        let t = token(&key, &secret, &room, "audio-pub");
+        assert_eq!(code(lk_connect_with_role(publ, url_c.as_ptr(), t.as_ptr(), LkRole::Publisher)), 0);
+        Some(AudioPair { sub, publ, received })
+    }
+
+    impl Drop for AudioPair {
+        fn drop(&mut self) {
+            lk_client_destroy(self.publ);
+            lk_client_destroy(self.sub);
+        }
+    }
+
+    fn state_of(client: *mut LkClientHandle) -> Arc<Mutex<ClientState>> {
+        unsafe { (*(client as *const Client)).0.clone() }
+    }
+
+    fn audio_track(client: *mut LkClientHandle, name: &str, rate: u32, channels: u32) -> *mut LkAudioTrackHandle {
+        let name = CString::new(name).unwrap();
+        let cfg = LkAudioTrackConfig { track_name: name.as_ptr(), sample_rate: rate as c_int, channels: channels as c_int, buffer_ms: 1_000 };
+        let mut track: *mut LkAudioTrackHandle = ptr::null_mut();
+        assert_eq!(code(lk_audio_track_create(client, &cfg, &mut track)), 0);
+        assert!(!track.is_null());
+        track
+    }
+
+    /// Publishes `ms` of audio in real time, 10 ms at a time.
+    fn push_audio(track: *mut LkAudioTrackHandle, rate: u32, channels: u32, ms: u32, mut sample: impl FnMut(usize) -> i16) {
+        let per_push = (rate / 100) as usize;
+        let begin = Instant::now();
+        let mut n = 0usize;
+        for i in 0..ms / 10 {
+            let pcm: Vec<i16> = (0..per_push).flat_map(|k| std::iter::repeat_n(sample(n + k), channels as usize)).collect();
+            n += per_push;
+            assert_eq!(code(lk_audio_track_publish_pcm_i16(track, pcm.as_ptr(), per_push)), 0);
+            std::thread::sleep((Duration::from_millis(10) * (i + 1)).saturating_sub(begin.elapsed()));
+        }
+    }
+
+    fn tone(rate: u32) -> impl FnMut(usize) -> i16 {
+        move |n| ((n as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 10_000.0) as i16
+    }
+
+    /// Audio published at every rate the plugin sends arrives. 44.1 kHz used to abort the process:
+    /// its 441 samples per 10 ms were passed as a queue length in ms, which must be a multiple of 10.
+    #[test]
+    fn e2e_audio_loopback_at_every_rate() {
+        for rate in [8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000] {
+            let Some(pair) = audio_pair("e2e_audio_loopback_at_every_rate") else { return; };
+            let track = audio_track(pair.publ, "e2e-audio", rate, 1);
+            push_audio(track, rate, 1, 2_000, tone(rate));
+            let loud = pair.received.loud.load(Ordering::Relaxed);
+            assert!(loud >= 50, "{rate} Hz: only {loud} audible callbacks");
+            assert_eq!((pair.received.rate.load(Ordering::Relaxed), pair.received.channels.load(Ordering::Relaxed)), (48_000, 1));
+            assert_eq!(code(lk_audio_track_destroy(track)), 0);
+        }
+    }
+
+    /// Bytes and packets the publisher sent on its only audio track.
+    fn audio_sent(client: *mut LkClientHandle) -> (u64, u64) {
+        let (track, rt) = {
+            let state = state_of(client);
+            let g = state.lock().unwrap();
+            (g.audio_tracks.values().next().unwrap().local_track.clone(), g.rt.clone())
+        };
+        rt.block_on(track.get_stats()).unwrap().iter().find_map(|s| match s {
+            RtcStats::OutboundRtp(o) => Some((o.sent.bytes_sent, o.sent.packets_sent)),
+            _ => None,
+        }).expect("no outbound stats")
+    }
+
+    /// lk_set_audio_publish_options reaches the encoder: the bitrate, and DTX on or off.
+    #[test]
+    fn e2e_audio_publish_options_apply() {
+        // White noise, so the encoder uses all the bitrate it is allowed.
+        fn noise() -> impl FnMut(usize) -> i16 {
+            let mut x = 0x1234_5678u32;
+            move |_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x as i16) / 4
+            }
+        }
+        let measure = |bitrate: c_int, dtx: c_int, silent: bool| -> Option<(u64, u64)> {
+            let pair = audio_pair("e2e_audio_publish_options_apply")?;
+            assert_eq!(code(lk_set_audio_publish_options(pair.publ, bitrate, dtx, 0)), 0);
+            let track = audio_track(pair.publ, "e2e-audio", 48_000, 1);
+            let mut n = noise();
+            let mut sample = move |i| if silent { 0 } else { n(i) };
+            push_audio(track, 48_000, 1, 1_500, &mut sample);
+            let before = audio_sent(pair.publ);
+            push_audio(track, 48_000, 1, 2_000, &mut sample);
+            let after = audio_sent(pair.publ);
+            assert_eq!(code(lk_audio_track_destroy(track)), 0);
+            Some((after.0 - before.0, after.1 - before.1))
+        };
+        let Some((low, _)) = measure(16_000, 0, false) else { return; };
+        let (high, _) = measure(96_000, 0, false).unwrap();
+        println!("bytes in 2 s: {low} at 16 kbps, {high} at 96 kbps");
+        assert!(high > low * 3, "bitrate ignored: {low} bytes at 16 kbps, {high} at 96 kbps");
+        let (_, dtx_off) = measure(48_000, 0, true).unwrap();
+        let (_, dtx_on) = measure(48_000, 1, true).unwrap();
+        println!("packets of silence in 2 s: {dtx_off} without DTX, {dtx_on} with DTX");
+        assert!(dtx_off >= 80, "silence is not sent with DTX off: {dtx_off} packets in 2 s");
+        assert!(dtx_on < 40, "DTX on still sent {dtx_on} packets of silence in 2 s");
+    }
+
+    /// Destroying a track unpublishes it, so subscribers do not keep a silent track.
+    #[test]
+    fn e2e_audio_track_destroy_unpublishes() {
+        let Some(pair) = audio_pair("e2e_audio_track_destroy_unpublishes") else { return; };
+        let remote_tracks = || -> usize {
+            let state = state_of(pair.sub);
+            let g = state.lock().unwrap();
+            g.room.as_ref().unwrap().remote_participants().values().map(|p| p.track_publications().len()).sum()
+        };
+        let track = audio_track(pair.publ, "e2e-audio", 48_000, 1);
+        assert!(wait_for(5, || remote_tracks() == 1, || {}), "track never published");
+        assert_eq!(code(lk_audio_track_destroy(track)), 0);
+        assert!(wait_for(5, || remote_tracks() == 0, || {}), "the subscriber still sees the destroyed track");
+    }
+
+    /// Publishing waits for the server; the client stays usable meanwhile.
+    #[test]
+    fn e2e_audio_track_create_leaves_the_client_usable() {
+        let Some(pair) = audio_pair("e2e_audio_track_create_leaves_the_client_usable") else { return; };
+        let state = state_of(pair.publ);
+        let done = Arc::new(AtomicU32::new(0));
+        let watcher = std::thread::spawn({
+            let done = done.clone();
+            move || {
+                let mut longest = Duration::ZERO;
+                while done.load(Ordering::Relaxed) == 0 {
+                    let begin = Instant::now();
+                    drop(state.lock().unwrap());
+                    longest = longest.max(begin.elapsed());
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                longest
+            }
+        });
+        let begin = Instant::now();
+        let track = audio_track(pair.publ, "e2e-audio", 48_000, 1);
+        let took = begin.elapsed();
+        done.store(1, Ordering::Relaxed);
+        let longest = watcher.join().unwrap();
+        println!("create took {took:?}, longest wait for the client {longest:?}");
+        assert!(longest < took / 2, "the client was locked for {longest:?} of the {took:?} a create takes");
+        assert_eq!(code(lk_audio_track_destroy(track)), 0);
+    }
+
+    /// The task that forwards a remote audio track ends with the session. It holds the client's
+    /// state, so a leaked one keeps the client and the track alive for the life of the process.
+    #[test]
+    fn e2e_audio_forwarder_ends_on_disconnect() {
+        let Some(pair) = audio_pair("e2e_audio_forwarder_ends_on_disconnect") else { return; };
+        let state = state_of(pair.sub);
+        let track = audio_track(pair.publ, "e2e-audio", 48_000, 1);
+        push_audio(track, 48_000, 1, 1_000, tone(48_000));
+        assert!(pair.received.loud.load(Ordering::Relaxed) > 0, "no audio arrived");
+        assert_eq!(code(lk_audio_track_destroy(track)), 0);
+        assert_eq!(code(lk_disconnect(pair.sub)), 0);
+        // Left: the client handle and this test.
+        assert!(wait_for(5, || Arc::strong_count(&state) == 2, || {}), "{} references to the client state remain", Arc::strong_count(&state));
+    }
+
+    /// The SDK reads a connection's descriptions from its own tasks, on every reconnect among
+    /// other times, while WebRTC's signaling thread replaces them. Two connections renegotiate
+    /// here while other threads read; reading a freed description crashes the process.
+    #[test]
+    fn descriptions_can_be_read_while_renegotiating() {
+        use livekit::webrtc::data_channel::DataChannelInit;
+        use livekit::webrtc::peer_connection::{AnswerOptions, OfferOptions};
+        use livekit::webrtc::peer_connection_factory::{PeerConnectionFactory, RtcConfiguration};
+
+        let factory = PeerConnectionFactory::default();
+        let config = RtcConfiguration {
+            ice_servers: vec![],
+            continual_gathering_policy: livekit::webrtc::peer_connection_factory::ContinualGatheringPolicy::GatherOnce,
+            ice_transport_type: livekit::webrtc::peer_connection_factory::IceTransportsType::All,
+        };
+        let a = factory.create_peer_connection(config.clone()).unwrap();
+        let b = factory.create_peer_connection(config).unwrap();
+        let _dc = a.create_data_channel("dc", DataChannelInit::default()).unwrap();
+
+        let done = Arc::new(AtomicU32::new(0));
+        let readers: Vec<_> = [a.clone(), b.clone()]
+            .into_iter()
+            .map(|pc| {
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    let mut read = 0u32;
+                    while done.load(Ordering::Relaxed) == 0 {
+                        for d in [pc.current_local_description(), pc.current_remote_description()].into_iter().flatten() {
+                            assert!(d.to_string().starts_with("v=0"));
+                            read += 1;
+                        }
+                    }
+                    read
+                })
+            })
+            .collect();
+
+        runtime().block_on(async {
+            let begin = Instant::now();
+            while begin.elapsed() < Duration::from_secs(2) {
+                let offer = a.create_offer(OfferOptions::default()).await.unwrap();
+                a.set_local_description(offer.clone()).await.unwrap();
+                b.set_remote_description(offer).await.unwrap();
+                let answer = b.create_answer(AnswerOptions::default()).await.unwrap();
+                b.set_local_description(answer.clone()).await.unwrap();
+                a.set_remote_description(answer).await.unwrap();
+            }
+        });
+        done.store(1, Ordering::Relaxed);
+        for r in readers {
+            assert!(r.join().unwrap() > 0);
+        }
+        a.close();
+        b.close();
+    }
+
     // ---- Host codecs (Path B) ----
 
     fn reset_all_host_codecs() {

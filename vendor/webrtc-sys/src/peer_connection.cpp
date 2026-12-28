@@ -19,6 +19,7 @@
 #include "livekit/peer_connection_factory.h"
 
 #include <memory>
+#include <utility>
 
 #include "api/data_channel_interface.h"
 #include "api/peer_connection_interface.h"
@@ -29,6 +30,7 @@
 #include "livekit/rtc_error.h"
 #include "livekit/rtp_transceiver.h"
 #include "rtc_base/logging.h"
+#include "rtc_base/thread.h"
 
 namespace livekit {
 
@@ -268,56 +270,67 @@ rust::Vec<RtpTransceiverPtr> PeerConnection::get_transceivers() const {
   return vec;
 }
 
+// WebRTC keeps ownership of its descriptions and frees them on the signaling
+// thread, the only thread that may dereference them (see the note above
+// local_description in api/peer_connection_interface.h). Cloning one on the
+// calling thread crashes when a renegotiation replaces it at the same time.
+static std::unique_ptr<SessionDescription> clone_description(
+    webrtc::PeerConnectionInterface& peer_connection,
+    const webrtc::SessionDescriptionInterface* (
+        webrtc::PeerConnectionInterface::*get)() const) {
+  std::unique_ptr<webrtc::SessionDescriptionInterface> clone =
+      peer_connection.signaling_thread()->BlockingCall(
+          [&]() -> std::unique_ptr<webrtc::SessionDescriptionInterface> {
+            const webrtc::SessionDescriptionInterface* description =
+                (peer_connection.*get)();
+            return description ? description->Clone() : nullptr;
+          });
+  if (!clone)
+    return nullptr;
+
+  return std::make_unique<SessionDescription>(std::move(clone));
+}
+
 std::unique_ptr<SessionDescription> PeerConnection::current_local_description()
     const {
-  auto local_description = peer_connection_->current_local_description();
-  if (local_description)
-    return std::make_unique<SessionDescription>(local_description->Clone());
-
-  return nullptr;
+  return clone_description(
+      *peer_connection_,
+      &webrtc::PeerConnectionInterface::current_local_description);
 }
 
 std::unique_ptr<SessionDescription> PeerConnection::current_remote_description()
     const {
-  auto remote_description = peer_connection_->current_remote_description();
-  if (remote_description)
-    return std::make_unique<SessionDescription>(remote_description->Clone());
-
-  return nullptr;
+  return clone_description(
+      *peer_connection_,
+      &webrtc::PeerConnectionInterface::current_remote_description);
 }
 
 std::unique_ptr<SessionDescription> PeerConnection::pending_local_description()
     const {
-  auto local_description = peer_connection_->pending_local_description();
-  if (local_description)
-    return std::make_unique<SessionDescription>(local_description->Clone());
-
-  return nullptr;
+  return clone_description(
+      *peer_connection_,
+      &webrtc::PeerConnectionInterface::pending_local_description);
 }
 
 std::unique_ptr<SessionDescription> PeerConnection::pending_remote_description()
     const {
-  auto remote_description = peer_connection_->pending_remote_description();
-  if (remote_description)
-    return std::make_unique<SessionDescription>(remote_description->Clone());
-
-  return nullptr;
+  return clone_description(
+      *peer_connection_,
+      &webrtc::PeerConnectionInterface::pending_remote_description);
 }
 
-std::unique_ptr<SessionDescription> PeerConnection::local_description() const {
-  auto local_description = peer_connection_->local_description();
-  if (local_description)
-    return std::make_unique<SessionDescription>(local_description->Clone());
-
-  return nullptr;
+std::unique_ptr<SessionDescription> PeerConnection::local_description()
+    const {
+  return clone_description(
+      *peer_connection_,
+      &webrtc::PeerConnectionInterface::local_description);
 }
 
-std::unique_ptr<SessionDescription> PeerConnection::remote_description() const {
-  auto remote_description = peer_connection_->remote_description();
-  if (remote_description)
-    return std::make_unique<SessionDescription>(remote_description->Clone());
-
-  return nullptr;
+std::unique_ptr<SessionDescription> PeerConnection::remote_description()
+    const {
+  return clone_description(
+      *peer_connection_,
+      &webrtc::PeerConnectionInterface::remote_description);
 }
 
 PeerConnectionState PeerConnection::connection_state() const {

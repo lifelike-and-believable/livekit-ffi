@@ -331,7 +331,7 @@ WebRTC Receive
 
 Applications can configure:
 - **Output format**: Sample rate and channel count for received audio
-- **Publish options**: Bitrate, DTX, stereo/mono
+- **Publish options**: Bitrate, DTX
 - **Buffer size**: Ring buffer capacity (compile-time)
 
 ---

@@ -33,6 +33,7 @@ SDK release with `git format-patch` / `git am`.
 | 3 | webrtc-sys | `video_track.cpp`: host native frames skip `NativeVideoSource`'s crop/scale. | The crop would convert the native frame to I420 on the capture thread instead of handing it to the host encoder. |
 | 4 | libwebrtc | `NativeBuffer::from_host_frame`; `native::host_video_codec` re-export. | Lets `livekit_ffi` create host native frames and call the `lkw_*` interface. |
 | 5 | webrtc-sys | `rtp_transceiver.{h,cpp}`, `peer_connection.cpp`: `set_codec_preferences` on a video transceiver lists the sender's other video codecs after the ones the caller gave. | The SDK offers only the requested codec. The LiveKit SFU takes its codec list for a connection from the first video m-section, so a second track with another codec was answered with, and sent as, the first track's codec. |
+| 6 | webrtc-sys | `peer_connection.cpp`: the session description getters clone on the signaling thread. | Upstream cloned on the calling thread, where WebRTC may free the description at the same moment. The SDK reads descriptions whenever a connection resumes, so a network interruption could crash the process. |
 
 ## Updating
 
